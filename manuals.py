@@ -73,8 +73,11 @@ def list_all():
     except (OSError, ValueError):
         safety.backup_bad(_index_path(), "읽기 실패")     # 다음 저장(add/delete)이 색인을 덮어쓰기 전에 보관
         items = []
-    return [BUILTIN, BUILTIN_X32] + [i for i in items if isinstance(i, dict) and isinstance(i.get("id"), str)
-                                     and MID_RE.fullmatch(i["id"]) and (folder() / f"{i['id']}.md").exists()]
+    good = [i for i in items if isinstance(i, dict) and isinstance(i.get("id"), str)
+            and MID_RE.fullmatch(i["id"]) and (folder() / f"{i['id']}.md").exists()]
+    if len(good) != len(items):
+        safety.backup_bad(_index_path(), f"자료 {len(items) - len(good)}개가 올바르지 않거나 본문 파일이 없어 뺌")     # 다음 저장이 색인에서 지우기 전에 보관
+    return [BUILTIN, BUILTIN_X32] + good
 
 
 def _save_index(items):
@@ -101,6 +104,7 @@ def delete(mid):
         raise ValueError("기본 내장 자료는 지울 수 없습니다.")
     p = _file_of(mid)                                   # 모양·위치가 맞지 않으면 여기서 ValueError — 아무것도 지우지 않음
     items = [i for i in list_all() if i["id"] != mid]
+    safety.check_writable(_index_path())                # 색인 원본을 보관하지 못했으면 여기서 멈춤(본문 파일도 지우지 않음)
     _save_index(items)
     try:
         p.unlink()
@@ -112,8 +116,9 @@ def add(title, model, body, source, pages=None, mid=None):
     mid = mid or ("m" + uuid.uuid4().hex[:10])
     p = _file_of(mid)                                   # 가져온 백업의 id 도 같은 관문을 지난다
     folder().mkdir(exist_ok=True)
-    p.write_text(body, encoding="utf-8")
     items = [i for i in list_all() if i["id"] != mid]
+    safety.check_writable(_index_path())                # 색인 원본을 보관하지 못했으면 본문도 쓰지 않고 멈춤
+    p.write_text(body, encoding="utf-8")
     items.append({"id": mid, "title": title[:80], "model": model[:60], "source": source[:300], "pages": pages,
                   "chars": len(body), "created": time.strftime("%Y-%m-%d %H:%M")})
     _save_index(items)

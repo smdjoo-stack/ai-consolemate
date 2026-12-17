@@ -47,7 +47,5 @@ def save_many(items):
                 data[key] = {"name": name, "type": typ}
             else:
                 data.pop(key, None)
-        tmp = PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(PATH)
+        safety.atomic_write_text(PATH, json.dumps(data, ensure_ascii=False, indent=1))     # 깨진 원본을 보관 못 했으면 SaveBlocked
         return data

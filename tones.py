@@ -7,6 +7,7 @@
 WING: 밴드 l·h = 쉘프, 1~4 = 피크. X32: 1~4번만. 컴프 값은 컴프 종류가 COMP(기본)일 때만 바꿈.
 """
 
+import contextlib
 import json
 import os
 import threading
@@ -91,28 +92,56 @@ def _fmt_hz(f):
 
 # ---------------------------------------------------------------- 저장소
 class ToneStore:
+    """톤 저장소. 화면 서버와 AI 도구(MCP)는 다른 프로세스라, 바꾸기 전에 최신 파일을 다시 읽어
+    (다른 쪽이 저장한 톤을 지우지 않게) 잠금 안에서 고치고 바로 저장한다(SceneStore 와 같은 방식)."""
+
     def __init__(self):
-        self.lock = threading.Lock()
-        self.tones = []
+        self.lock = threading.RLock()
+        self._tones = []
+        self._sig = None
         self._read()
 
     def path(self):
         return Path(os.environ.get("CONSOLEMATE_TONES") or (HERE / "tones.json"))
 
+    def _stat(self):
+        try:
+            st = self.path().stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
     def _read(self):
         p = self.path()
+        self._sig = self._stat()
         try:
-            self.tones = json.loads(p.read_text(encoding="utf-8"))
-            if not isinstance(self.tones, list):
+            self._tones = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(self._tones, list):
                 raise ValueError("목록이 아님")
         except FileNotFoundError:
-            self.tones = []
+            self._tones = []
         except (OSError, ValueError):
             safety.backup_bad(p, "읽기 실패")      # 빈 목록으로 시작하되 다음 저장이 덮어쓰기 전에 원본 보관
-            self.tones = []
+            self._tones = []
+
+    @property
+    def tones(self):
+        with self.lock:
+            if self._stat() != self._sig:
+                self._read()
+            return self._tones
+
+    @contextlib.contextmanager
+    def transaction(self):
+        """읽기→고치기→쓰기를 한 덩어리로: 스레드 잠금 + 다른 프로세스와의 파일 잠금, 시작할 때 최신 파일을 다시 읽는다."""
+        p = self.path()
+        with self.lock, safety.file_lock(p.with_name(p.name + ".lock")):
+            self._read()
+            yield
 
     def _write(self):
-        safety.atomic_write_text(self.path(), json.dumps(self.tones, ensure_ascii=False, indent=1))
+        safety.atomic_write_text(self.path(), json.dumps(self._tones, ensure_ascii=False, indent=1))
+        self._sig = self._stat()
 
     def find(self, key):
         key = str(key or "").strip()
@@ -122,26 +151,26 @@ class ToneStore:
         name = str(name or "").strip()[:30]
         if not name:
             raise ValueError("톤 이름을 입력해 주세요.")
-        with self.lock:
+        with self.transaction():
             t = self.find(name)
             if t is None:
                 t = {"id": uuid.uuid4().hex[:8], "name": name}
-                self.tones.append(t)
+                self._tones.append(t)
             t.update(values=values, source=source, saved=time.strftime("%Y-%m-%d %H:%M"))
             self._write()
             return t
 
     def delete(self, key):
-        with self.lock:
+        with self.transaction():
             t = self.find(key)
             if t is None:
                 raise ValueError("없는 톤입니다.")
-            self.tones.remove(t)
+            self._tones.remove(t)
             self._write()
 
     def replace_all(self, tones):
-        with self.lock:
-            self.tones = [dict(t, values=safety.clean_tone_values(t["values"])) for t in tones
+        with self.transaction():
+            self._tones = [dict(t, values=safety.clean_tone_values(t["values"])) for t in tones
                           if isinstance(t, dict) and isinstance(t.get("name"), str) and t.get("name") and isinstance(t.get("values"), dict)
                           and isinstance(t.get("id"), str) and len(t["id"]) <= 40 and t["id"].replace("-", "").replace("_", "").isalnum()]
             self._write()
@@ -210,7 +239,7 @@ def saved_items(values):
     return items
 
 
-def apply_items(tools, ch, items, preview=False):
+def apply_items(tools, ch, items, preview=False, record=None):
     """설정 목록 적용(또는 미리보기). EQ 종류가 STD 가 아니거나 컴프 종류가 COMP 가 아니면 그 부분은 건너뜀."""
     ch = int(ch)
     notes = []
@@ -234,6 +263,8 @@ def apply_items(tools, ch, items, preview=False):
         if label and (cur is None or abs(float(cur) - float(val)) > 0.05):
             changes.append({"key": key, "label": label, "from": None if cur is None else round(float(cur), 1), "to": val})
     if not preview:
+        if record is not None:
+            record(before)         # 첫 쓰기 '전에' 되돌리기 값을 남긴다
         for key, val, _ in items:
             tools.set_channel_param(ch, key, val, confirmed=True)
     return {"channel": ch, "name": tools._name("ch", ch), "changes": changes, "notes": notes, "undo": before}

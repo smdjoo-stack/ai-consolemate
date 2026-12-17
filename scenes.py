@@ -39,7 +39,8 @@ class SceneStore:
         self._scenes = []
         self._sig = None               # 마지막으로 읽거나 쓴 파일의 (수정시각, 크기)
         self.active_id = None          # 마지막으로 적용한 씬 (이 프로세스 안에서만)
-        self.last_undo = None          # {"scene": 이름, "values": {...}, "at": 시각} (이 프로세스 안에서만)
+        self._undo = None              # last_undo 의 메모리 사본(파일 `scenes.undo.json` 과 같은 내용)
+        self._undo_sig = None
         self._load()
 
     # ---- 파일 읽기/쓰기
@@ -67,6 +68,49 @@ class SceneStore:
     def _refresh(self):
         if self._stat() != self._sig:
             self._load()
+
+    # ---- 되돌리기 값(가장 최근 적용 1건): 화면 서버와 AI 도구(MCP)가 같이 보도록 파일로도 둔다
+    @property
+    def _undo_path(self):
+        return self.path.with_name(self.path.stem + ".undo.json")
+
+    @property
+    def last_undo(self):
+        """{"scene": 이름, "values": {...}, "at": 시각} 또는 None. 다른 프로세스가 바꿨으면 파일에서 다시 읽는다."""
+        with self.lock:
+            try:
+                st = self._undo_path.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                sig = None
+            if sig != self._undo_sig:
+                self._undo_sig = sig
+                self._undo = None
+                if sig is not None:
+                    try:
+                        u = json.loads(self._undo_path.read_text(encoding="utf-8"))
+                        if isinstance(u, dict) and isinstance(u.get("values"), dict) and isinstance(u.get("scene"), str):
+                            self._undo = u      # 값은 적용할 때 safety 검사를 다시 거친다
+                    except (OSError, ValueError):
+                        pass
+            return self._undo
+
+    @last_undo.setter
+    def last_undo(self, value):
+        with self.lock:
+            self._undo = value
+            try:
+                if value is None:
+                    self._undo_path.unlink(missing_ok=True)
+                else:
+                    safety.atomic_write_text(self._undo_path, json.dumps(value, ensure_ascii=False))
+            except OSError:
+                pass                            # 파일로 못 남겨도 이 프로세스 안에서는 동작
+            try:
+                st = self._undo_path.stat()
+                self._undo_sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                self._undo_sig = None
 
     @property
     def scenes(self):

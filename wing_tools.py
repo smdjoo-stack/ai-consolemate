@@ -306,10 +306,10 @@ TOOLS = [
     {
         "name": "recall_scene",
         "description": "저장된 '예배 순서'로 콘솔을 전환합니다(페이더는 1초 동안 부드럽게). 사용자가 그 순서로 바꾸라고 분명히 요청했을 때만 쓰세요. "
-                       "무엇이 바뀌는지만 보려면 preview_only=true.",
+                       "무엇이 바뀌는지만 보려면 preview_only=true. 레벨을 한 번에 10 dB 넘게 올리는 항목이 있으면 확인을 요구하니, 바뀔 내용을 사용자에게 보여 주고 동의받은 뒤 confirmed=true 로 다시 호출하세요.",
         "input_schema": {
             "type": "object",
-            "properties": {"name": {"type": "string"}, "preview_only": {"type": "boolean"}},
+            "properties": {"name": {"type": "string"}, "preview_only": {"type": "boolean"}, "confirmed": {"type": "boolean"}},
             "required": ["name"],
         },
     },
@@ -521,6 +521,10 @@ class NeedConfirm(ToolError):
     """큰 폭 증가 - 사용자 확인 필요"""
 
 
+class IncompatibleScene(ToolError):
+    """저장된 씬이 지금 연결된 콘솔 종류에 없는 채널·버스 등을 담고 있다(다른 기종용). 목록에는 보이되 적용은 거부한다."""
+
+
 # 콘솔 값을 바꾸는 공개 메서드 — 화면 서버의 여러 요청·MCP 가 동시에 불러도 한 번에 하나씩 실행(safety.WRITE_LOCK).
 # 읽기(미터·목록 등)는 잠그지 않아 장면을 부드럽게 내리는 동안에도 화면이 멈추지 않는다.
 WRITE_METHODS = ("set_send", "set_fader", "adjust_fader", "set_mute", "set_low_cut", "set_main_send", "control", "set_channel_param",
@@ -528,11 +532,12 @@ WRITE_METHODS = ("set_send", "set_fader", "adjust_fader", "set_mute", "set_low_c
                  "apply_state", "set_channel_name", "apply_setup", "undo_setup", "save_scene", "recall_scene", "voice_eq_preset",
                  "voice_eq_tweak", "set_dyn_raw", "comp_preset", "comp_tweak", "tone_preset", "tone_save", "apply_feedback_notch",
                  "undo_feedback_notch", "set_dca_assign", "set_output_patch", "save_console_scene", "set_scene_safes",
-                 "recall_console_scene")
+                 "recall_console_scene", "sends_on_fader")
 
 
 class WingTools:
     LIMITS = LIMITS
+    NAME_MAX = 16          # 채널 이름 길이 상한(WING 16자 — 실물 콘솔로는 확인하지 못한 가정, 필요하면 이 값을 조정)
     family = "wing"
 
     def __init_subclass__(cls, **kw):      # X32Tools 처럼 같은 이름을 다시 정의한 쪽도 똑같이 잠근다
@@ -1200,7 +1205,7 @@ class WingTools:
         if not 1 <= num <= count:
             raise ToolError(f"{self.GRP_KO.get(grp, grp)} 번호는 1~{count} 입니다.")
         gaddr, iaddr = f"/ch/{ch}/in/conn/grp", f"/ch/{ch}/in/conn/in"
-        prev = (self._txt(gaddr), (self._txt(iaddr) or "1").strip())
+        prev = self._known_route(gaddr, iaddr)       # 지금 연결을 읽지 못했으면 여기서 멈춘다(쓰기 전)
         before, after = self._route_label(prev[0], prev[1]), self._route_label(grp, num)
         name = self._name("ch", ch) or f"채널 {ch}"
         if prev == (grp, str(num)):
@@ -1242,7 +1247,7 @@ class WingTools:
         for k, (tg, tn) in enumerate(targets):
             n = start + k
             gaddr, iaddr = f"/io/out/{og}/{n}/grp", f"/io/out/{og}/{n}/in"
-            pg, pn = self._txt(gaddr), (self._txt(iaddr) or "1").strip()
+            pg, pn = self._known_route(gaddr, iaddr)   # 읽지 못한 단자가 하나라도 있으면 아무것도 쓰기 전에 멈춘다
             items.append((gaddr, iaddr, pg, pn, tg, tn))
             lines.append(f"{self.GRP_KO.get(og, og)} 출력 {n}: {self._route_label(pg, pn)} → {self._route_label(tg, tn)}")
         if all((pg, pn) == (tg, str(tn)) or (pg == tg == "OFF") for _, _, pg, pn, tg, tn in items):
@@ -1261,6 +1266,19 @@ class WingTools:
             raise
         self._out_cache = None
         return {"바뀐_것": lines, "되돌리기": "가능"}
+
+    def _known_route(self, gaddr, iaddr):
+        """(그룹, 번호) 현재 연결. 읽지 못했거나(시간 초과·빈 응답) 알 수 없으면 ToolError —
+        모르는 값을 지어내면 도중 실패 때 되돌리기가 엉뚱한 곳(예: BUS 1)으로 연결해 버린다."""
+        g = self._txt(gaddr)
+        if not g:
+            raise ToolError("현재 연결을 콘솔에서 읽지 못해 바꾸지 않았습니다(되돌릴 원래 값을 알 수 없음). 콘솔 연결을 확인하고 다시 시도하세요.")
+        n = (self._txt(iaddr) or "").strip()
+        if not n:
+            if g.upper() != "OFF":
+                raise ToolError("현재 연결 번호를 콘솔에서 읽지 못해 바꾸지 않았습니다(되돌릴 원래 값을 알 수 없음). 콘솔 연결을 확인하고 다시 시도하세요.")
+            n = "1"
+        return g, n
 
     def _rollback_routes(self, items):
         """items 의 이전 값으로 전부 되돌린다. 하나라도 못 돌리면 False(남은 건 되돌리기 정보로 다시 시도 가능)."""
@@ -1393,16 +1411,19 @@ class WingTools:
             return "켜짐" if v else "꺼짐"
         return "-∞" if v <= -143.9 else f"{v:+.1f} dB".replace("+0.0", "0.0")
 
-    def diff_state(self, values, tol=0.15):
-        """저장된 값과 지금 콘솔 값의 차이 목록 (레벨은 tol dB 이내면 같은 것으로 봄)."""
+    def diff_state(self, values, tol=0.15, unknown=None):
+        """저장된 값과 지금 콘솔 값의 차이 목록 (레벨은 tol dB 이내면 같은 것으로 봄).
+        unknown 에 리스트를 주면, 현재 값을 읽지 못해 비교하지 못한 주소를 거기에 담는다(적용 쪽이 거부하는 데 씀)."""
         names, out = {}, []
         try:
             values = safety.clean_scene_values(values, self.LIMITS)     # 허용 밖 주소·NaN·범위 밖은 여기서 막힘
         except ValueError as e:
-            raise ToolError(f"예배 순서 값이 올바르지 않습니다: {e}")
+            raise IncompatibleScene(f"이 예배 순서는 지금 연결된 {self.model_label} 에서 쓸 수 없는 항목을 담고 있습니다(다른 기종용일 수 있음): {e}")
         for addr, target in values.items():
             cur = self._num(addr)
             if cur is None:
+                if unknown is not None:
+                    unknown.append(addr)
                 continue
             same = (int(cur) == int(target)) if (addr.endswith("/mute") or addr.endswith("/on")) else abs(float(cur) - float(target)) < tol \
                 or (float(cur) <= -143.9 and float(target) <= -143.9)
@@ -1412,14 +1433,35 @@ class WingTools:
                             "text": f"{who} {what}: {self._fmt(addr, cur)} → {self._fmt(addr, target)}"})
         return out
 
-    def apply_state(self, values, fade_ms=1000, record=None):
+    @staticmethod
+    def _ramp(frm, to, steps):
+        """frm → to 로 가는 중간값(마지막은 to). 항상 frm 과 to 사이이고 한 방향으로만 움직인다(내릴 때 처음 값이 시작값보다 높지 않음).
+        -60 dB 아래는 dB 로 보간하면 의미가 없어 건너뛴다: 아래쪽 끝이 -60 보다 낮으면 그 구간은 한 번에 간다."""
+        frm, to = float(frm), float(to)
+        lo = -60.0
+        if steps <= 1 or max(frm, to) <= lo:
+            return [to]
+        a, b = max(frm, lo), max(to, lo)
+        vals = [a + (b - a) * i / steps for i in range(1, steps)]
+        return vals + [to]
+
+    def apply_state(self, values, fade_ms=1000, record=None, confirmed=False):
         """값 적용. 되돌리기용 이전 값을 돌려줍니다.
         순서: 1) 꺼지는 것(뮤트 켜기·센드 끄기) 2) 내려가는 레벨 3) 켜지는 것(뮤트 풀기·센드 켜기) 4) 올라가는 레벨.
         → 옛 값이 큰 채널은 소리가 나기 전에 먼저 낮아진다(뮤트를 풀 때 +10 dB 가 잠깐 나가던 것 방지).
         record(undo) 는 첫 쓰기 '전에' 불린다 — 도중에 시간 초과가 나도 되돌리기 값이 남는다."""
         import time as _t
         with safety.WRITE_LOCK():
-            changes = self.diff_state(values)
+            unknown = []
+            changes = self.diff_state(values, unknown=unknown)
+            if unknown:      # 지금 값을 모르는 항목이 있으면 뮤트를 풀거나 올릴 때 얼마나 크게 열릴지 알 수 없다 → 아무것도 쓰지 않고 거부
+                raise ToolError(f"콘솔에서 현재 값을 읽지 못한 항목이 {len(unknown)}개 있어(예: {unknown[0]}) 적용하지 않았습니다. "
+                                f"콘솔 연결을 확인하고 다시 시도하세요. 콘솔은 바뀌지 않았습니다.")
+            big = [c for c in changes if not (c["addr"].endswith("/mute") or c["addr"].endswith("/on"))
+                   and float(c["to"]) > float(c["from"]) and safety.raise_needs_confirm(float(c["from"]), float(c["to"]))]
+            if big and not confirmed:
+                raise NeedConfirm(f"{len(big)}곳의 레벨을 한 번에 {MAX_RAISE_DB:.0f} dB 넘게 올립니다 (예: {big[0]['text']}). "
+                                  f"하울링 위험이 있습니다. 확인 뒤 다시 적용하세요.")
             undo = {c["addr"]: c["from"] for c in changes}
             if record is not None and changes:
                 record(undo)
@@ -1433,14 +1475,10 @@ class WingTools:
 
             def fade(group):
                 steps = max(1, int(fade_ms) // 50) if fade_ms else 1
-                def start(c):
-                    return max(float(c["from"]), -60.0)
-                for i in range(1, steps + 1):
-                    for c in group:
-                        to = float(c["to"])
-                        end = max(to, -60.0)
-                        v = start(c) + (end - start(c)) * i / steps
-                        self.w.send(c["addr"], float(to if (i == steps) else v))
+                ramps = [self._ramp(c["from"], c["to"], steps) for c in group]
+                for i in range(len(ramps[0]) if ramps else 0):
+                    for c, rp in zip(group, ramps):
+                        self.w.send(c["addr"], float(rp[min(i, len(rp) - 1)]))
                     if steps > 1:
                         _t.sleep(fade_ms / 1000 / steps)
                 for c in group:     # 마지막 값 확실히
@@ -1458,9 +1496,12 @@ class WingTools:
         from scenes import STORE, SCOPE_LABELS
         out = []
         for s in STORE.scenes:
-            d = self.diff_state(s.get("values", {}))
+            try:
+                n_diff = len(self.diff_state(s.get("values", {})))
+            except IncompatibleScene:
+                n_diff = "이 콘솔에서는 쓸 수 없음(다른 기종용)"
             out.append({"이름": s["name"], "담은_것": [SCOPE_LABELS[k] for k, v in s.get("scope", {}).items() if v],
-                        "항목_수": len(s.get("values", {})), "지금과_다른_항목_수": len(d)})
+                        "항목_수": len(s.get("values", {})), "지금과_다른_항목_수": n_diff})
         return {"예배_순서": out, "마지막_적용": next((s["name"] for s in STORE.scenes if s["id"] == STORE.active_id), None)}
 
     def compare_scene(self, name, tolerance_db=1.0):
@@ -1507,7 +1548,7 @@ class WingTools:
         ch = int(channel)
         self._check("ch", ch)
         before = self._name("ch", ch)
-        name = str(name).strip()
+        name = "".join(c for c in str(name) if c.isprintable()).strip()[:self.NAME_MAX]     # 제어 문자(NUL 등) 제거 + 길이 제한
         self.w.send(f"/ch/{ch}/name", name)
         import time as _t
         _t.sleep(0.05)
@@ -1682,7 +1723,7 @@ class WingTools:
         s = STORE.upsert(name, self.capture_state(scope), scope, lineup=lineup)
         return {"저장됨": s["name"], "항목_수": len(s["values"])}
 
-    def recall_scene(self, name, preview_only=False):
+    def recall_scene(self, name, preview_only=False, confirmed=False):
         from scenes import STORE
         s = STORE.find(name)
         if not s:
@@ -1693,10 +1734,10 @@ class WingTools:
         with safety.WRITE_LOCK():
             def record(undo):      # 쓰기 전에 되돌리기 값부터 남긴다(도중에 실패해도 되돌릴 수 있게)
                 STORE.last_undo = {"scene": s["name"], "values": undo, "at": __import__("time").strftime("%H:%M:%S")}
-            changes, undo = self.apply_state(s["values"], record=record)
+            changes, undo = self.apply_state(s["values"], record=record, confirmed=confirmed)
             STORE.active_id = s["id"]
         return {"적용됨": s["name"], "바뀐_항목": [c["text"] for c in changes][:40], "바뀐_항목_수": len(changes),
-                "되돌리기": "화면의 되돌리기 버튼으로 이전 상태로 돌아갈 수 있습니다."}
+                "되돌리기": "되돌리기 값은 scenes 파일 옆에 저장되어, 화면의 되돌리기 버튼으로도 이전 상태로 돌아갈 수 있습니다(가장 최근 적용 1건)."}
 
     # -------------------------------------------------- 목소리 EQ (성별·나이·마이크 프리셋)
     def _voice_undo(self, ch):
@@ -1708,11 +1749,9 @@ class WingTools:
         import voice_eq
         self._check("ch", channel)
         try:
-            r = voice_eq.apply(self, channel, gender, age, mic, use, preview=bool(preview_only))
+            r = voice_eq.apply(self, channel, gender, age, mic, use, preview=bool(preview_only), record=self._voice_undo(channel).append)
         except ValueError as e:
             raise ToolError(str(e))
-        if not preview_only:
-            self._voice_undo(channel).append(r["undo"])
         r.pop("undo", None)
         r["안내"] = "미리보기입니다. 적용하려면 preview_only 없이 다시 호출하세요." if preview_only else \
             "적용했어요. 실제로 들어 보고 먹먹함·또렷함·치찰음 등을 voice_eq_tweak 으로 조금씩 다듬으세요. 되돌리기 가능."
@@ -1725,15 +1764,16 @@ class WingTools:
             stack = self._voice_undo(channel)
             if not stack:
                 raise ToolError("되돌릴 목소리 EQ 변경이 없습니다.")
-            voice_eq.restore(self, channel, stack.pop())
+            voice_eq.restore(self, channel, stack[-1])      # 다 되돌린 뒤에 꺼낸다(도중에 실패하면 되돌리기 값이 남아 다시 시도 가능)
+            stack.pop()
             return {"채널": int(channel), "되돌림": True, "남은_되돌리기": len(stack)}
         if not kind:
             raise ToolError("kind 를 골라 주세요.")
         try:
-            r = voice_eq.tweak(self, channel, kind)
+            r = voice_eq.tweak(self, channel, kind, record=self._voice_undo(channel).append)
         except ValueError as e:
             raise ToolError(str(e))
-        self._voice_undo(channel).append(r.pop("undo"))
+        r.pop("undo", None)
         return r
 
     # -------------------------------------------------- 컴프 (용도별 시작값·다듬기·빈티지 모델 세부값)
@@ -1774,11 +1814,9 @@ class WingTools:
         import compressor
         self._check("ch", channel)
         try:
-            r = compressor.apply(self, channel, preset, preview=bool(preview_only))
+            r = compressor.apply(self, channel, preset, preview=bool(preview_only), record=self._voice_undo(channel).append)
         except ValueError as e:
             raise ToolError(str(e))
-        if not preview_only:
-            self._voice_undo(channel).append(r["undo"])
         r.pop("undo", None)
         return r
 
@@ -1786,10 +1824,10 @@ class WingTools:
         import compressor
         self._check("ch", channel)
         try:
-            r = compressor.tweak(self, channel, kind)
+            r = compressor.tweak(self, channel, kind, record=self._voice_undo(channel).append)
         except ValueError as e:
             raise ToolError(str(e))
-        self._voice_undo(channel).append(r.pop("undo"))
+        r.pop("undo", None)
         return r
 
     # -------------------------------------------------- 톤 프리셋 (악기·우리 교회 톤·복사)
@@ -1814,11 +1852,9 @@ class WingTools:
                     raise ToolError(f"'{preset}' 톤이 없습니다. 고를 수 있는 것: {', '.join(names)}")
                 items, title = tones.saved_items(t["values"]), f"우리 교회 톤 ‘{t['name']}’"
                 why = [f"{t.get('saved', '')}에 {t.get('source', '')}에서 저장한 톤"]
-            r = tones.apply_items(self, channel, items, preview=bool(preview_only))
+            r = tones.apply_items(self, channel, items, preview=bool(preview_only), record=self._voice_undo(channel).append)
         except ValueError as e:
             raise ToolError(str(e))
-        if not preview_only:
-            self._voice_undo(channel).append(r["undo"])
         r.pop("undo", None)
         r.update(preset=title, why=why)
         return r

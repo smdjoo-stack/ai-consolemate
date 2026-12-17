@@ -58,6 +58,7 @@ class X32Tools(WingTools):
     LIMITS = {"ch": 32, "aux": 8, "bus": 16, "main": 2, "mtx": 6, "dca": 8}
     family = "x32"
     model_label = "X32"
+    NAME_MAX = 12          # X32 채널 이름 12자
     NOT_YET = "X32/M32에서는 ‘{}’ 기능을 이 프로그램에서 아직 쓸 수 없습니다. 콘솔의 {} 화면에서 직접 해 주세요."
 
     def _name(self, kind, index):

@@ -27,7 +27,7 @@ except ImportError:  # 보기 전용(구독) 모드에서는 필요 없음
 from wing_osc import WingClient, number_of
 import consoles
 from consoles import discover
-from wing_tools import TOOLS, NeedConfirm, ToolError, WingTools
+from wing_tools import TOOLS, IncompatibleScene, NeedConfirm, ToolError, WingTools
 from scenes import STORE, SCOPE_DEFAULT, SCOPE_LABELS
 import safety
 import speakers
@@ -96,12 +96,33 @@ def json_loads(raw):
     return json.loads(raw, parse_constant=_reject_const)
 
 
+def _split_authority(h):
+    """Host 헤더 → (이름, 포트 문자열 또는 None). 모양이 맞지 않으면 None.
+    허용 모양: `이름`, `이름:숫자`, `[IPv6]`, `[IPv6]:숫자` — 대괄호 뒤에 다른 글자가 붙은 것(`[::1]evil`)이나 숫자 아닌 포트는 거부."""
+    if h.startswith("["):
+        end = h.find("]")
+        if end < 0:
+            return None
+        name, rest = h[1:end], h[end + 1:]
+    else:
+        if h.count(":") > 1:
+            return None
+        name, _, port = h.partition(":")
+        rest = ":" + port if ":" in h else ""
+    if rest:
+        if not re.fullmatch(r":[0-9]{1,5}", rest) or int(rest[1:]) > 65535:
+            return None
+        return name, rest[1:]
+    return name, None
+
+
 def host_allowed(host_header):
     """Host 헤더 검사(DNS 재바인딩 방지) — localhost 또는 IP 주소 글자만 허용. 임의의 도메인 이름은 거부."""
     h = (host_header or "").strip().lower()
-    if not h:
+    sp = _split_authority(h) if h else None
+    if sp is None:
         return False
-    name = h[1:h.index("]")] if h.startswith("[") and "]" in h else h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+    name = sp[0]
     if name == "localhost":
         return True
     try:
@@ -113,14 +134,24 @@ def host_allowed(host_header):
 
 def origin_allowed(origin, host_header, fetch_site):
     """브라우저가 보낸 Origin·Sec-Fetch-Site 검사 — 다른 사이트(다른 출처)에서 온 요청은 거부.
-    헤더가 아예 없는 요청(curl·MCP 같은 브라우저 아닌 도구)은 통과: 브라우저는 교차 출처 POST 에 항상 Origin 을 붙인다."""
+    헤더가 아예 없는 요청(curl·MCP 같은 브라우저 아닌 도구)은 통과: 브라우저는 교차 출처 POST 에 항상 Origin 을 붙인다.
+    기본 포트(http 80·https 443)는 써도 안 써도 같은 것으로 비교한다."""
     if fetch_site and fetch_site.lower() not in ("same-origin", "none"):
         return False
     if origin is None:
         return True
     if origin.strip().lower() == "null":
         return False
-    return urlsplit(origin).netloc.lower() == (host_header or "").strip().lower()
+    sp = _split_authority((host_header or "").strip().lower())
+    if sp is None:
+        return False
+    try:
+        u = urlsplit(origin.strip())
+        o_host, o_port = u.hostname, u.port or {"http": 80, "https": 443}.get(u.scheme)
+    except ValueError:
+        return False
+    h_port = int(sp[1]) if sp[1] else 80
+    return o_host is not None and o_host == sp[0] and o_port == h_port
 
 
 PAIR_COOKIE = "cm_pair"
@@ -232,6 +263,11 @@ def load_config():
             "web_port": 8800,
             "allow_other_devices": False,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        if os.name == "posix" and path.stat().st_mode & 0o077:      # 예전 버전이 만든 설정 파일(API 키 포함)을 시작할 때 나만 읽게 고친다
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -546,6 +582,8 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                     diff = len(assistant.tools.diff_state(s.get("values", {})))
                 except TimeoutError:
                     diff = None
+                except IncompatibleScene:               # 다른 기종용 씬 — 목록에는 두고 '쓸 수 없음'으로 표시(목록 전체가 실패하지 않게)
+                    diff = "incompatible"
                 if state.get("diff_gen", 0) == gen:
                     c[s["id"]] = (time.time(), diff)
                 return diff
@@ -559,8 +597,9 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
             out = []
             for s in STORE.scenes:
                 diff = self._scene_diff(s) if assistant.tools is not None else None
+                bad = diff == "incompatible"
                 out.append({"id": s["id"], "name": s["name"], "color": s.get("color"), "scope": s.get("scope", {}),
-                            "count": len(s.get("values", {})), "diff": diff, "updated": s.get("updated"), "lineup": s.get("lineup", "")})
+                            "count": len(s.get("values", {})), "diff": None if bad else diff, "incompatible": bad, "updated": s.get("updated"), "lineup": s.get("lineup", "")})
             undo = STORE.last_undo
             self._json({"scenes": out, "active": STORE.active_id, "scopeLabels": SCOPE_LABELS, "scopeDefault": SCOPE_DEFAULT,
                         "undo": {"scene": undo["scene"], "at": undo["at"], "count": len(undo["values"])} if undo else None})
@@ -592,15 +631,15 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                     with safety.WRITE_LOCK():        # 적용 + 되돌리기·현재 씬 기록을 한 덩어리로(동시에 두 씬을 불러도 기록이 어긋나지 않게)
                         def record(undo):            # 첫 쓰기 '전에' 되돌리기 값 저장 — 도중에 시간 초과가 나도 되돌릴 수 있음
                             STORE.last_undo = {"scene": s["name"], "values": undo, "at": time.strftime("%H:%M:%S")}
-                        changes, undo = t.apply_state(s["values"], fade, record=record)
+                        changes, undo = t.apply_state(s["values"], fade, record=record, confirmed=_flag(data.get("confirmed")))
                         STORE.active_id = s["id"]
                     return self._json({"ok": True, "changed": len(changes)})
                 if action == "undo":
-                    u = STORE.last_undo
-                    if not u:
-                        raise KeyError("되돌릴 것이 없습니다.")
-                    with safety.WRITE_LOCK():
-                        t.apply_state(u["values"], 1000)
+                    with safety.WRITE_LOCK():          # 잠금을 잡은 '뒤에' 되돌리기 값을 읽는다 — 기다리는 사이 다른 적용이 값을 바꿨을 수 있음
+                        u = STORE.last_undo
+                        if not u:
+                            raise KeyError("되돌릴 것이 없습니다.")
+                        t.apply_state(u["values"], 1000, confirmed=True)     # 이전 상태로 돌아가는 것이라 올림 확인은 건너뜀
                         STORE.last_undo = None
                         STORE.active_id = None
                     return self._json({"ok": True, "scene": u["scene"]})
@@ -615,6 +654,8 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 else:
                     return self._json({"error": "알 수 없는 요청"}, 404)
                 return self._json({"ok": True})
+            except NeedConfirm as e:             # ToolError 의 하위라서 먼저 잡는다 → 409(화면이 확인을 받고 confirmed:true 로 다시 보냄)
+                return self._json({"error": str(e), "needConfirm": True}, 409)
             except (ValueError, KeyError, ToolError) as e:
                 return self._json({"error": str(e).strip("'\"")}, 400)
             except TimeoutError as e:
@@ -690,7 +731,7 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
             return True
 
         def do_GET(self):
-            if not self._gate() or not self._guard():
+            if not self._guard() or not self._gate():
                 return
             if self.path == "/":
                 self._send(200, page, "text/html; charset=utf-8")
@@ -923,7 +964,7 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
             return n
 
         def _do_POST(self):
-            if not self._gate() or not self._guard(post=True):
+            if not self._guard(post=True) or not self._gate():
                 return
             length = self._content_length()
             if length is None:
@@ -1252,7 +1293,7 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
             elif self.path == "/api/setup/plan":
                 self._tools_call(lambda t: t.plan_setup(data.get("items") or [], bool(data.get("overwrite"))))
             elif self.path == "/api/setup/apply":
-                self._tools_call(lambda t: t.apply_setup(data.get("items") or [], bool(data.get("overwrite")), True))
+                self._tools_call(lambda t: t.apply_setup(data.get("items") or [], bool(data.get("overwrite")), _flag(data.get("confirmed"))))
             elif self.path == "/api/setup/undo":
                 self._tools_call(lambda t: t.undo_setup())
             elif self.path == "/api/soundcheck/judge":

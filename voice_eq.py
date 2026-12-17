@@ -91,7 +91,7 @@ TWEAKS = {
 TWEAK_LIMIT = 6.0
 
 
-def apply(tools, ch, gender, age, mic="handheld", use="speech", preview=False):
+def apply(tools, ch, gender, age, mic="handheld", use="speech", preview=False, record=None):
     """프리셋 적용 (또는 미리보기). 되돌리기용 이전 값을 함께 돌려줌."""
     ch = int(ch)
     items, why = build(gender, age, mic, use)
@@ -108,18 +108,22 @@ def apply(tools, ch, gender, age, mic="handheld", use="speech", preview=False):
         if label and (cur is None or abs(float(cur) - float(val)) > 0.05):
             changes.append({"key": key, "label": label, "from": None if cur is None else round(float(cur), 1), "to": val})
     if not preview:
+        if record is not None:
+            record(before)         # 첫 쓰기 '전에' 되돌리기 값을 남긴다(도중에 실패해도 되돌릴 수 있음)
         for key, val, _ in items:
             tools.set_channel_param(ch, key, val, confirmed=True)
     return {"channel": ch, "name": tools._name("ch", ch), "changes": changes, "why": why, "undo": before,
             "preset": f"{GENDERS[gender]} · {AGES[age]} · {MICS[mic]} · {USES[use]}"}
 
 
-def tweak(tools, ch, kind):
+def tweak(tools, ch, kind, record=None):
     t = TWEAKS.get(kind)
     if t is None:
         raise ValueError("알 수 없는 다듬기입니다.")
     ch = int(ch)
     before, done = {}, []
+    if record is not None:
+        record(before)             # 같은 dict 를 먼저 올려 두고 쓰기 직전마다 채운다 — 도중에 실패해도 그때까지 바꾼 값은 되돌릴 수 있음
     for band, delta in t["eq"]:
         if tools.family == "x32" and band in ("l", "h"):
             band, delta = "4", delta     # X32는 4번 밴드로 대신

@@ -2590,7 +2590,7 @@ function toast(msg, err = false) {
 async function post(path, body) {
   const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
   const d = await r.json().catch(() => ({ error: '프로그램 응답 오류' }));
-  if (d.error) throw new Error(d.error);
+  if (d.error) { const err = new Error(d.error); err.needConfirm = !!d.needConfirm; throw err; }
   return d;
 }
 async function loadScenes() {
@@ -2607,7 +2607,8 @@ function renderScenes() {
     list.innerHTML = '<div class="sb-empty">아직 없어요. 콘솔을 예배 순서(예: 찬양)에 맞춘 뒤 오른쪽 <b>＋ 지금 상태 저장</b>을 누르세요.</div>';
   } else {
     list.innerHTML = scenes.scenes.map((s, i) => {
-      const st = s.diff === 0 ? '<span class="sc-state match">✓ 지금 상태</span>'
+      const st = s.incompatible ? '<span class="sc-state">다른 기종용 — 이 콘솔에서는 쓸 수 없음</span>'
+        : s.diff === 0 ? '<span class="sc-state match">✓ 지금 상태</span>'
         : s.diff == null ? '<span class="sc-state">확인 중</span>' : `<span class="sc-state">${s.diff}곳 다름</span>`;
       return `<div class="scene ${s.id === scenes.active ? 'active' : ''}" style="--sc:${esc(s.color || '#8b6cff')}" data-id="${esc(s.id)}">
         <button class="sc-main" title="${esc(s.name)}(으)로 전환 (Alt+${i + 1})">
@@ -2660,7 +2661,13 @@ async function openApply(id) {
     go.onclick = async ev => {
       ev.preventDefault(); go.disabled = true; go.textContent = '전환 중…';
       try {
-        const r = await post('/api/scenes/apply', { id, smooth: d.querySelector('#smooth').checked });
+        const smooth = d.querySelector('#smooth').checked;
+        let r;
+        try { r = await post('/api/scenes/apply', { id, smooth }); }
+        catch (e) {      // 레벨을 크게 올리는 전환은 서버가 확인을 요구한다 → 사용자가 동의하면 confirmed 로 다시 보냄
+          if (!e.needConfirm || !confirm(e.message + '\n\n그래도 전환할까요?')) throw e;
+          r = await post('/api/scenes/apply', { id, smooth, confirmed: true });
+        }
         closeDialog(); toast(`‘${s.name}’(으)로 전환했어요 · ${r.changed}곳`);
       } catch (e) { go.disabled = false; go.textContent = '전환하기'; toast(e.message, true); }
       lastControlAt = Date.now(); loadRouting(); loadScenes();
@@ -2714,7 +2721,7 @@ function showSetupPlan(items, overwrite, p) {
     d.querySelector('#stGo').onclick = async ev => {
       ev.preventDefault(); ev.target.disabled = true; ev.target.textContent = '적용 중…';
       try {
-        const r = await post('/api/setup/apply', { items, overwrite });
+        const r = await post('/api/setup/apply', { items, overwrite, confirmed: true });     // 위 '이렇게 바뀝니다' 계획을 보고 누른 버튼
         closeDialog(); toast(`적용했어요 · 이름 ${r['이름_바뀐_채널'].length}곳${r['DCA_배정'] ? `, DCA ${r['DCA_배정']}곳` : ''}`);
         loadRouting && loadRouting();
         openDialog(`<header><h3>✅ 적용했어요</h3><p>${esc(r['적용됨'])}</p></header><div class="body"><p class="muted">잘못 눌렀다면 되돌릴 수 있어요.</p></div>

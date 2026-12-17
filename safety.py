@@ -49,9 +49,12 @@ def raw_value(v, what="값"):
 
 
 def raise_needs_confirm(cur, target):
-    """현재 값 cur(모르면 None)에서 target 으로 올리는 것이 확인이 필요한 크기인가.
-    -∞(꺼짐)·모름은 SILENCE_BASE_DB 에서 시작한 것으로 봄 — 그래서 꺼진 채널은 -10 dB 까지만 확인 없이 열립니다."""
-    base = SILENCE_BASE_DB if (cur is None or cur <= SILENCE_DB) else cur
+    """현재 값 cur 에서 target 으로 올리는 것이 확인이 필요한 크기인가.
+    -∞(꺼짐)은 SILENCE_BASE_DB 에서 시작한 것으로 봄 — 그래서 꺼진 채널은 -10 dB 까지만 확인 없이 열립니다.
+    현재 값을 읽지 못했으면(None) 얼마나 올리는 건지 알 수 없으니, 끄는 값(-∞)으로 보내는 것 말고는 모두 확인이 필요합니다."""
+    if cur is None:
+        return target > SILENCE_DB
+    base = SILENCE_BASE_DB if cur <= SILENCE_DB else cur
     return target - base > MAX_RAISE_DB
 
 
@@ -146,7 +149,7 @@ def clean_scene(s, limits=None):
     return out
 
 
-IMPORT_MAX_SCENES = 200      # 가져오기(/api/restore)에서만 쓰는 상한 — 내 컴퓨터의 파일을 읽을 때는 적용하지 않음
+IMPORT_MAX_SCENES = 2000     # 가져오기(/api/restore)에서만 쓰는 남용 방지 상한 — 이 프로그램이 내보낸 백업(씬 수백 개)은 다시 가져올 수 있어야 한다. 내 컴퓨터의 파일을 읽을 때는 적용하지 않음
 
 
 def clean_scenes(lst, limits=None, skip_bad=False, max_items=IMPORT_MAX_SCENES):
@@ -339,6 +342,7 @@ def serialize_methods(cls, names):
 def atomic_write_text(path, text, mode=None):
     """임시 파일(매번 다른 이름)에 쓴 뒤 바꿔치기 — 동시에 쓰는 쪽이 같은 .tmp 를 밟거나 반쯤 쓴 파일이 남지 않게."""
     path = Path(path)
+    check_writable(path)             # 깨진 원본을 보관하지 못했으면 덮어쓰지 않는다
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -361,28 +365,73 @@ def from_console(addr, host):
 
 
 # ---------------------------------------------------------------- 저장 파일이 깨졌을 때: 덮어쓰기 전에 보관
-WARNINGS = []        # 운영자에게 알릴 문장들(/api/status 의 warnings 로 나감)
+WARNINGS = []        # 운영자에게 알릴 문장들(/api/status 의 warnings 로 나감). 오래된 것부터 버려 WARNINGS_MAX 개까지만 둔다
+WARNINGS_MAX = 50
+BLOCKED = {}         # 경로 → 이유: 보관본을 아직 못 만든 원본. 보관이 확인될 때까지 그 파일에는 저장하지 않는다
+_BACKUP_LOCK = threading.Lock()
+
+
+class SaveBlocked(ValueError):
+    """원본을 따로 보관하지 못해 저장을 거부한다(ValueError 의 하위 — 화면은 읽을 수 있는 오류로 보여 준다)."""
+
+
+def _warn(msg):
+    if msg not in WARNINGS:
+        WARNINGS.append(msg)
+        del WARNINGS[:-WARNINGS_MAX]
+        print("경고:", msg)
 
 
 def backup_bad(path, why):
     """읽을 수 없거나 일부를 버려야 하는 저장 파일을 `<이름>.bad-<시각>` 으로 복사해 둔다(원본은 그대로).
     '읽기 실패 → 빈 목록 → 다음 저장이 원본을 덮어씀' 으로 저장해 둔 데이터가 사라지는 것을 막는다.
-    같은 내용의 보관본이 이미 있으면 또 만들지 않는다. 보관본 경로를 돌려준다(복사 실패 시 None)."""
+    같은 내용의 보관본이 이미 있으면 또 만들지 않는다(그것도 '보관됨'). 보관본 경로를 돌려준다.
+    복사에 실패하면 None 을 돌려주고 그 파일을 BLOCKED 에 올린다 — check_writable 이 보관이 확인될 때까지 저장을 거부한다."""
     path = Path(path)
-    try:
-        data = path.read_bytes()
-        for old in path.parent.glob(path.name + ".bad-*"):
-            if old.read_bytes() == data:
-                return old
-        dst = path.with_name(f"{path.name}.bad-{time.strftime('%Y%m%d-%H%M%S')}")
-        n = 1
-        while dst.exists():
-            n += 1
-            dst = path.with_name(f"{path.name}.bad-{time.strftime('%Y%m%d-%H%M%S')}-{n}")
-        dst.write_bytes(data)
-    except OSError:
-        return None
-    msg = f"{path.name} 을(를) 읽지 못했거나 일부를 쓸 수 없어({why}) 원본을 {dst.name} 로 따로 보관했습니다. 이 폴더에서 확인해 주세요."
-    WARNINGS.append(msg)
-    print("경고:", msg)
-    return dst
+    key = str(path)
+    with _BACKUP_LOCK:
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            BLOCKED.pop(key, None)         # 지킬 원본이 없다
+            return None
+        except OSError:
+            data = None
+        dst = None
+        if data is not None:
+            try:
+                for old in path.parent.glob(path.name + ".bad-*"):
+                    if old.read_bytes() == data:
+                        BLOCKED.pop(key, None)
+                        return old
+                dst = path.with_name(f"{path.name}.bad-{time.strftime('%Y%m%d-%H%M%S')}")
+                n = 1
+                while dst.exists():
+                    n += 1
+                    dst = path.with_name(f"{path.name}.bad-{time.strftime('%Y%m%d-%H%M%S')}-{n}")
+                dst.write_bytes(data)
+                if dst.read_bytes() != data:        # 쓴 것이 원본과 같은지 확인(디스크가 가득 차 잘렸을 수 있음)
+                    raise OSError("보관본이 원본과 다릅니다")
+            except OSError:
+                if dst is not None:
+                    with contextlib.suppress(OSError):
+                        dst.unlink()
+                data = None
+        if data is None:
+            BLOCKED[key] = why
+            _warn(f"{path.name} 을(를) 읽지 못했거나 일부를 쓸 수 없는데({why}) 원본을 따로 보관하지도 못했습니다(디스크 공간·권한 확인). "
+                  f"원본을 지키기 위해 보관할 수 있을 때까지 이 파일에는 저장하지 않습니다.")
+            return None
+        BLOCKED.pop(key, None)
+        _warn(f"{path.name} 을(를) 읽지 못했거나 일부를 쓸 수 없어({why}) 원본을 {dst.name} 로 따로 보관했습니다. 이 폴더에서 확인해 주세요.")
+        return dst
+
+
+def check_writable(path):
+    """덮어쓰기 직전 관문: 원본 보관이 안 된 파일이면 보관을 다시 시도하고, 그래도 안 되면 SaveBlocked."""
+    key = str(Path(path))
+    why = BLOCKED.get(key)
+    if why is None:
+        return
+    if backup_bad(path, why) is None and key in BLOCKED:
+        raise SaveBlocked(f"{Path(path).name} 의 원본을 따로 보관하지 못해 저장하지 않았습니다(디스크 공간·권한을 확인한 뒤 다시 시도해 주세요). 저장된 내용은 그대로 있습니다.")

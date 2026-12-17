@@ -66,17 +66,17 @@ def _need_comp(tools, ch):
                              f"콘솔에서 컴프 종류를 COMP로 바꾼 뒤 다시 해 주세요.")
 
 
-def apply(tools, ch, key, preview=False):
+def apply(tools, ch, key, preview=False, record=None):
     import tones
     ch = int(ch)
     _need_comp(tools, ch)
     items, why = preset_items(key)
-    r = tones.apply_items(tools, ch, items, preview=preview)
+    r = tones.apply_items(tools, ch, items, preview=preview, record=record)
     r.update(preset=f"컴프: {PRESETS[key]['label']}", why=why)
     return r
 
 
-def tweak(tools, ch, kind):
+def tweak(tools, ch, kind, record=None):
     t = TWEAKS.get(kind)
     if t is None:
         raise ValueError("알 수 없는 다듬기입니다.")
@@ -84,6 +84,8 @@ def tweak(tools, ch, kind):
     _need_comp(tools, ch)
     get = lambda k: tools._num_opt(tools._param_spec(ch, k)[0])
     before, done = {}, []
+    if record is not None:
+        record(before)
     if not get("dyn_on"):
         before["dyn_on"] = 0
         tools.set_channel_param(ch, "dyn_on", 1, confirmed=True)
