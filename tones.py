@@ -14,6 +14,8 @@ import time
 import uuid
 from pathlib import Path
 
+import safety
+
 HERE = Path(__file__).parent
 
 # 악기: 로우컷 Hz(None=끔), 밴드 1~4 (Hz, dB, Q), 하이 쉘프 (Hz, dB), 컴프 (문턱 dB, 비율, 어택 ms, 릴리즈 ms, 보충 dB) 또는 None
@@ -98,16 +100,19 @@ class ToneStore:
         return Path(os.environ.get("CONSOLEMATE_TONES") or (HERE / "tones.json"))
 
     def _read(self):
+        p = self.path()
         try:
-            self.tones = json.loads(self.path().read_text(encoding="utf-8"))
+            self.tones = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(self.tones, list):
+                raise ValueError("목록이 아님")
+        except FileNotFoundError:
+            self.tones = []
         except (OSError, ValueError):
+            safety.backup_bad(p, "읽기 실패")      # 빈 목록으로 시작하되 다음 저장이 덮어쓰기 전에 원본 보관
             self.tones = []
 
     def _write(self):
-        p = self.path()
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.tones, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(p)
+        safety.atomic_write_text(self.path(), json.dumps(self.tones, ensure_ascii=False, indent=1))
 
     def find(self, key):
         key = str(key or "").strip()
@@ -136,7 +141,9 @@ class ToneStore:
 
     def replace_all(self, tones):
         with self.lock:
-            self.tones = [t for t in tones if isinstance(t, dict) and t.get("name") and isinstance(t.get("values"), dict)]
+            self.tones = [dict(t, values=safety.clean_tone_values(t["values"])) for t in tones
+                          if isinstance(t, dict) and isinstance(t.get("name"), str) and t.get("name") and isinstance(t.get("values"), dict)
+                          and isinstance(t.get("id"), str) and len(t["id"]) <= 40 and t["id"].replace("-", "").replace("_", "").isalnum()]
             self._write()
 
 

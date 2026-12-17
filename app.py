@@ -3,8 +3,13 @@
 실행: python app.py  →  브라우저에서 http://localhost:8800
 """
 
+import hmac
+import http.cookies
+import ipaddress
 import json
 import os
+import re
+import secrets
 import socket
 import sys
 import threading
@@ -12,6 +17,7 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 try:
     import anthropic
@@ -23,6 +29,7 @@ import consoles
 from consoles import discover
 from wing_tools import TOOLS, NeedConfirm, ToolError, WingTools
 from scenes import STORE, SCOPE_DEFAULT, SCOPE_LABELS
+import safety
 import speakers
 import manuals
 import gemini
@@ -80,20 +87,77 @@ SYSTEM_PROMPT = """당신은 교회 예배 음향을 돕는 'AI 콘솔메이트'
   도구로 하는 직접 조작은 연결된 콘솔 종류에 따라 다릅니다(<console> 안내가 있으면 그것을 따르세요)."""
 
 
+def _reject_const(c):
+    raise ValueError(f"허용되지 않는 값: {c}")
+
+
+def json_loads(raw):
+    """요청 JSON 읽기 — NaN·Infinity 글자는 거부(콘솔 값이 최대로 바뀌는 것 방지)."""
+    return json.loads(raw, parse_constant=_reject_const)
+
+
+def host_allowed(host_header):
+    """Host 헤더 검사(DNS 재바인딩 방지) — localhost 또는 IP 주소 글자만 허용. 임의의 도메인 이름은 거부."""
+    h = (host_header or "").strip().lower()
+    if not h:
+        return False
+    name = h[1:h.index("]")] if h.startswith("[") and "]" in h else h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+    if name == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+def origin_allowed(origin, host_header, fetch_site):
+    """브라우저가 보낸 Origin·Sec-Fetch-Site 검사 — 다른 사이트(다른 출처)에서 온 요청은 거부.
+    헤더가 아예 없는 요청(curl·MCP 같은 브라우저 아닌 도구)은 통과: 브라우저는 교차 출처 POST 에 항상 Origin 을 붙인다."""
+    if fetch_site and fetch_site.lower() not in ("same-origin", "none"):
+        return False
+    if origin is None:
+        return True
+    if origin.strip().lower() == "null":
+        return False
+    return urlsplit(origin).netloc.lower() == (host_header or "").strip().lower()
+
+
+PAIR_COOKIE = "cm_pair"
+MAX_JSON_BODY = 32 * 1024 * 1024        # JSON 요청 본문 한도(백업 가져오기가 가장 큼)
+
+
+UPLOAD_PATHS = ("/api/manuals/upload", "/api/refsong/analyze")      # 파일 본문을 그대로 보내는 두 곳 (X-Filename 헤더 필수)
+
+
+def bind_host(cfg):
+    """태블릿 접속이 꺼져 있으면 이 컴퓨터(127.0.0.1)에서만 듣는다 — 같은 와이파이의 다른 기기는 연결 자체가 안 됨."""
+    return "0.0.0.0" if cfg.get("allow_other_devices") else "127.0.0.1"
+
+
+def _flag(v):
+    """확인(confirmed) 같은 참/거짓은 JSON true 일 때만 참 — 문자열 "false" 가 참이 되던 것을 막음."""
+    return v is True
+
+
 # ---------------------------------------------------------------- 설정
 def config_path():
     # 시험용: CONSOLEMATE_CONFIG 환경변수로 다른 설정 파일을 쓸 수 있음
     return Path(os.environ.get("CONSOLEMATE_CONFIG") or (HERE / "config.json"))
 
 
+_CFG_LOCK = threading.Lock()
+
+
 def update_config(**fields):
-    """config.json 의 다른 설정은 그대로 두고 주어진 항목만 바꿈. 바뀐 전체 설정을 돌려줌."""
+    """config.json 의 다른 설정은 그대로 두고 주어진 항목만 바꿈. 바뀐 전체 설정을 돌려줌.
+    읽기→고치기→쓰기 전체를 잠그고(스레드 + 다른 프로세스), 임시 파일은 매번 다른 이름으로 써서 바꿔치기한다 —
+    동시에 두 곳이 바꿔도 서로의 항목을 지우거나 같은 .tmp 를 밟아 오류가 나지 않는다."""
     path = config_path()
-    cfg = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    cfg.update(fields)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    with _CFG_LOCK, safety.file_lock(safety.lock_dir() / ".consolemate_config.lock"):
+        cfg = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        cfg.update(fields)
+        safety.atomic_write_text(path, json.dumps(cfg, ensure_ascii=False, indent=2), mode=0o600)    # API 키가 들어 있어 나만 읽고 쓰게
     return cfg
 
 
@@ -442,8 +506,10 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                     ips.append(sk.getsockname()[0])
             except OSError:
                 pass
-            urls = [f"http://{i}:{self.server.server_address[1]}" for i in ips if not i.startswith("127.")]
             on = bool(state["cfg"].get("allow_other_devices"))
+            tok = state.get("pair_token") if (on and self._is_local()) else None     # 접속 코드는 이 PC 화면에서만 보여 준다(태블릿에는 주지 않음)
+            q = f"/?t={tok}" if tok else ""
+            urls = [f"http://{i}:{self.server.server_address[1]}{q}" for i in ips if not i.startswith("127.")] if (self._is_local() or not on) else []
             import qr
             return {"enabled": on, "isLocal": self._is_local(), "urls": urls,
                     "qr": [qr.svg(u) for u in urls] if on and self._is_local() else []}
@@ -475,12 +541,19 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 hit = c.get(s["id"])
                 if hit and time.time() - hit[0] < 12:
                     return hit[1]
+                gen = state.get("diff_gen", 0)          # 계산을 시작할 때의 '세대' — 그 사이 콘솔을 바꾸는 요청이 있었으면 저장하지 않는다
                 try:
                     diff = len(assistant.tools.diff_state(s.get("values", {})))
                 except TimeoutError:
                     diff = None
-                c[s["id"]] = (time.time(), diff)
+                if state.get("diff_gen", 0) == gen:
+                    c[s["id"]] = (time.time(), diff)
                 return diff
+
+        def _invalidate_diff(self):
+            """콘솔 값을 바꿀 수 있는 요청이 끝나면(실패해도) 기억해 둔 비교 결과를 버리고, 진행 중이던 계산 결과도 못 쓰게 한다."""
+            state["diff_gen"] = state.get("diff_gen", 0) + 1
+            state.get("diffc", {}).clear()
 
         def _scenes_list(self):
             out = []
@@ -493,7 +566,6 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                         "undo": {"scene": undo["scene"], "at": undo["at"], "count": len(undo["values"])} if undo else None})
 
         def _scenes_post(self, action, data):
-            state.get("diffc", {}).clear()      # 저장·적용 등으로 바뀌었으니 기억해 둔 비교 결과 버림
             t = assistant.tools
             if t is None and action in ("save", "preview", "compare", "apply", "undo", "suggest"):
                 return self._json({"error": "WING 콘솔에 연결되어 있지 않습니다."}, 503)
@@ -517,17 +589,20 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                     return self._json(r)
                 if action == "apply":
                     fade = 1000 if data.get("smooth", True) else 0
-                    changes, undo = t.apply_state(s["values"], fade)
-                    STORE.active_id = s["id"]
-                    STORE.last_undo = {"scene": s["name"], "values": undo, "at": time.strftime("%H:%M:%S")}
+                    with safety.WRITE_LOCK():        # 적용 + 되돌리기·현재 씬 기록을 한 덩어리로(동시에 두 씬을 불러도 기록이 어긋나지 않게)
+                        def record(undo):            # 첫 쓰기 '전에' 되돌리기 값 저장 — 도중에 시간 초과가 나도 되돌릴 수 있음
+                            STORE.last_undo = {"scene": s["name"], "values": undo, "at": time.strftime("%H:%M:%S")}
+                        changes, undo = t.apply_state(s["values"], fade, record=record)
+                        STORE.active_id = s["id"]
                     return self._json({"ok": True, "changed": len(changes)})
                 if action == "undo":
                     u = STORE.last_undo
                     if not u:
                         raise KeyError("되돌릴 것이 없습니다.")
-                    t.apply_state(u["values"], 1000)
-                    STORE.last_undo = None
-                    STORE.active_id = None
+                    with safety.WRITE_LOCK():
+                        t.apply_state(u["values"], 1000)
+                        STORE.last_undo = None
+                        STORE.active_id = None
                     return self._json({"ok": True, "scene": u["scene"]})
                 if action == "delete":
                     STORE.delete(s["id"])
@@ -544,6 +619,8 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 return self._json({"error": str(e).strip("'\"")}, 400)
             except TimeoutError as e:
                 return self._json({"error": str(e)}, 504)
+            finally:
+                self._invalidate_diff()  # 저장·적용 등이 끝난 뒤(실패해도) 비교 결과 버림 — 끝나기 전에 버리면 옛 값이 다시 채워짐(세대 번호로도 막음)
 
         # ---------- 첫 설정 · 사운드체크 ----------
         def _tools_call(self, fn):
@@ -552,28 +629,73 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 return self._json({"error": "콘솔에 연결되어 있지 않습니다."}, 503)
             try:
                 self._json(fn(t))
+            except NeedConfirm as e:           # ToolError 의 하위라서 반드시 먼저 잡아야 409(확인 필요)로 나간다
+                self._json({"error": str(e), "needConfirm": True}, 409)
             except (ToolError, ValueError, KeyError, TypeError) as e:
                 self._json({"error": str(e).strip("'\"")}, 400)
-            except NeedConfirm as e:
-                self._json({"error": str(e), "needConfirm": True}, 409)
             except TimeoutError as e:
                 self._json({"error": str(e)}, 504)
 
+        def _paired(self, tok):
+            """요청 쿠키의 접속 코드가 지금 코드와 같은가(시간 일정 비교)."""
+            try:
+                got = http.cookies.SimpleCookie(self.headers.get("Cookie") or "").get(PAIR_COOKIE)
+            except http.cookies.CookieError:
+                return False
+            return bool(got) and hmac.compare_digest(got.value.encode(), tok.encode())
+
         def _gate(self):
-            """같은 와이파이의 다른 기기(태블릿)는 '태블릿 접속'을 켠 경우에만 들어올 수 있음."""
-            if self._is_local() or state["cfg"].get("allow_other_devices"):
+            """이 PC 는 그대로 통과. 같은 와이파이의 다른 기기(태블릿)는 '태블릿 접속'을 켠 경우에만, 그리고
+            QR·주소에 든 접속 코드를 한 번 가져온 기기(쿠키)만 들어올 수 있음."""
+            if self._is_local():
                 return True
-            self._send(403, "태블릿 접속이 꺼져 있습니다. 방송실 PC의 설정 > 태블릿에서 켜세요.".encode("utf-8"),
+            if not state["cfg"].get("allow_other_devices"):
+                self._send(403, "태블릿 접속이 꺼져 있습니다. 방송실 PC의 설정 > 태블릿에서 켜세요.".encode("utf-8"),
+                           "text/plain; charset=utf-8")
+                return False
+            tok = state.get("pair_token")
+            if tok and self._paired(tok):
+                return True
+            if tok and getattr(self, "command", "GET") == "GET":
+                p = urlsplit(self.path)
+                given = (parse_qs(p.query).get("t") or [""])[0]
+                if p.path == "/" and given and hmac.compare_digest(given.encode(), tok.encode()):
+                    # 처음 연결: 코드를 쿠키로 바꿔 주고 주소창에서는 코드를 지운다(HttpOnly·SameSite=Strict — 다른 사이트·스크립트가 못 읽음)
+                    self.send_response(302)
+                    self.send_header("Set-Cookie", f"{PAIR_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000")
+                    self.send_header("Location", "/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return False
+            self._send(401, "이 기기는 아직 연결되지 않았습니다. 방송실 PC 의 설정 > 태블릿에 나오는 QR 코드를 다시 찍어 주세요.".encode("utf-8"),
                        "text/plain; charset=utf-8")
             return False
 
+        def _guard(self, post=False):
+            """브라우저 보호: Host 허용 목록 → (쓰기면) Origin·Sec-Fetch-Site → Content-Type. 통과하면 True."""
+            if not host_allowed(self.headers.get("Host")):
+                self._json({"error": "허용되지 않는 주소로 접속했습니다. IP 주소나 localhost 로 열어 주세요."}, 403)
+                return False
+            if post:
+                if not origin_allowed(self.headers.get("Origin"), self.headers.get("Host"), self.headers.get("Sec-Fetch-Site")):
+                    self._json({"error": "다른 사이트에서 온 요청은 받지 않습니다."}, 403)
+                    return False
+                if self.path in UPLOAD_PATHS:
+                    if not self.headers.get("X-Filename"):
+                        self._json({"error": "파일 이름 헤더(X-Filename)가 필요합니다."}, 400)
+                        return False
+                elif (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+                    self._json({"error": "Content-Type 은 application/json 이어야 합니다."}, 415)
+                    return False
+            return True
+
         def do_GET(self):
-            if not self._gate():
+            if not self._gate() or not self._guard():
                 return
             if self.path == "/":
                 self._send(200, page, "text/html; charset=utf-8")
             elif self.path == "/api/status":
-                self._json(status)
+                self._json(dict(status, warnings=list(safety.WARNINGS)))
             elif self.path == "/api/health":
                 self._json(health.check())
             elif self.path in ("/api/meters", "/api/rta"):
@@ -627,11 +749,12 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
             elif self.path == "/api/settings":
                 cfg = state["cfg"]
                 sub_ok, sub_msg = claude_sub.login_status() if self._is_local() else (False, "")
-                self._json({"hasKey": bool(state["key"]), "keyHint": "" if state["key"] == "subscription" else key_hint(state["key"]),
+                hint = key_hint if self._is_local() else (lambda k: "설정됨" if k else "")      # 키 앞뒤 글자는 이 PC 화면에만
+                self._json({"hasKey": bool(state["key"]), "keyHint": "" if state["key"] == "subscription" else hint(state["key"]),
                             "provider": ai_provider(cfg), "providerLabel": PROVIDER_LABEL[ai_provider(cfg)],
                             "googleModel": cfg.get("google_model", ""),
-                            "keys": {"google": key_hint(cfg.get("google_api_key", "")),
-                                     "anthropic": key_hint(cfg.get("anthropic_api_key", ""))},
+                            "keys": {"google": hint(cfg.get("google_api_key", "")),
+                                     "anthropic": hint(cfg.get("anthropic_api_key", ""))},
                             "subscription": {"cli": bool(claude_sub.find_cli()), "loggedIn": sub_ok, "message": sub_msg},
                             "canEdit": self._is_local(), "sdk": anthropic is not None})
             elif self.path == "/api/manuals":
@@ -779,18 +902,48 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 return self._json({"error": f"처리하지 못했습니다: {msg}"}, 502)
 
         def do_POST(self):
-            if not self._gate():
+            try:
+                self._do_POST()
+            finally:
+                self._invalidate_diff()       # 어떤 POST 든 콘솔 값을 바꿨을 수 있다 — 씬 비교 기억을 버림(씬 외의 쓰기 경로 포함)
+
+        def _content_length(self):
+            """Content-Length 를 숫자로 읽어 돌려준다. 숫자가 아니거나(음수·부호·공백 등) 너무 크면 오류 응답을 보내고 None."""
+            raw = self.headers.get("Content-Length")
+            if raw is None:
+                return 0
+            if not re.fullmatch(r"[0-9]{1,12}", raw.strip() if isinstance(raw, str) else ""):
+                self._json({"error": "Content-Length 가 올바르지 않습니다."}, 400)
+                return None
+            n = int(raw)
+            limit = {"/api/manuals/upload": manuals.MAX_FILE, "/api/refsong/analyze": 150 * 1024 * 1024}.get(self.path, MAX_JSON_BODY)
+            if n > limit:
+                self._json({"error": f"요청이 너무 큽니다({limit // (1024 * 1024)} MB 초과)."}, 413)
+                return None
+            return n
+
+        def _do_POST(self):
+            if not self._gate() or not self._guard(post=True):
                 return
-            length = int(self.headers.get("Content-Length") or 0)
+            length = self._content_length()
+            if length is None:
+                return
             if self.path == "/api/tablet":
                 if not self._is_local():
                     return self._json({"error": "이 설정은 방송실 PC에서만 바꿀 수 있습니다."}, 403)
                 try:
-                    body = json.loads(self.rfile.read(length) or b"{}")
+                    body = json_loads(self.rfile.read(length) or b"{}")
                 except ValueError:
                     return self._json({"error": "요청을 읽지 못했습니다."}, 400)
                 state["cfg"] = update_config(allow_other_devices=bool(body.get("enabled")))
-                return self._json(self._tablet_info())
+                # 켤 때마다 새 접속 코드(끌 때는 없앰) — 예전 QR·쿠키는 즉시 무효. 코드는 메모리에만 두고 파일에는 쓰지 않는다
+                state["pair_token"] = secrets.token_urlsafe(16) if state["cfg"].get("allow_other_devices") else None
+                info = self._tablet_info()
+                if bind_host(state["cfg"]) != state.get("bind"):
+                    # 태블릿 접속을 켜면 모든 주소로, 끄면 이 컴퓨터(127.0.0.1)로만 듣도록 서버를 다시 연다
+                    state["rebind"] = True
+                    threading.Timer(0.4, state["server"].shutdown).start()
+                return self._json(info)
             if self.path == "/api/manuals/upload":
                 if length > manuals.MAX_FILE:
                     return self._json({"error": "파일이 너무 큽니다(80 MB 초과)."}, 413)
@@ -810,8 +963,10 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 state["refsong"] = r
                 return self._json(r)
             try:
-                data = json.loads(self.rfile.read(length) or b"{}")
-            except json.JSONDecodeError:
+                data = json_loads(self.rfile.read(length) or b"{}")
+            except ValueError:
+                return self._json({"error": "bad json"}, 400)
+            if not isinstance(data, dict):
                 return self._json({"error": "bad json"}, 400)
             if self.path == "/api/chat":
                 text = str(data.get("message", "")).strip()
@@ -823,9 +978,9 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                     return self._json({"error": "WING 콘솔에 연결되어 있지 않습니다."}, 503)
                 level = data.get("level")
                 try:
-                    level = None if level is None else float(level)
+                    level = None if level is None else safety.finite(level, "레벨")
                     assistant.tools.control(data.get("target") or {}, level=level, on=data.get("on"),
-                                            confirmed=bool(data.get("confirmed")))
+                                            confirmed=_flag(data.get("confirmed")))
                     self._json({"ok": True})
                 except NeedConfirm as e:
                     self._json({"needConfirm": True, "error": str(e)}, 409)
@@ -906,10 +1061,10 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 try:
                     act = self.path.rsplit("/", 1)[-1]
                     if act == "input":
-                        r = t.set_channel_input(data.get("ch"), data.get("grp"), data.get("num"), confirmed=bool(data.get("confirmed")))
+                        r = t.set_channel_input(data.get("ch"), data.get("grp"), data.get("num"), confirmed=_flag(data.get("confirmed")))
                     elif act == "output":
                         r = t.set_output_routing(data.get("og"), data.get("on"), data.get("source"), data.get("sn") or 1,
-                                                 stereo=bool(data.get("stereo", True)), confirmed=bool(data.get("confirmed")))
+                                                 stereo=bool(data.get("stereo", True)), confirmed=_flag(data.get("confirmed")))
                     elif act == "undo":
                         r = t.undo_routing()
                     else:
@@ -934,8 +1089,10 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                         if "church" in parts:
                             fields.update(church_name=str(b.get("church_name", ""))[:40], church_notes=str(b.get("church_notes", ""))[:4000])
                         if "scenes" in parts and isinstance(b.get("scenes"), list):
-                            with STORE.lock:
-                                STORE.scenes = b["scenes"]
+                            lim = getattr(assistant.tools, "LIMITS", None)
+                            clean = safety.clean_scenes(b["scenes"], lim)      # 가져온 씬 검사(주소 허용 목록·범위·id·색)
+                            with STORE.transaction():
+                                STORE.scenes = clean
                                 STORE.active_id = None
                                 STORE._write()
                         if "speakers" in parts and isinstance(b.get("speakers"), dict):
@@ -990,8 +1147,11 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 import refsong
                 from urllib.parse import urlparse
                 url = str(data.get("url") or "").strip()
-                if url and (urlparse(url).scheme not in ("http", "https") or not urlparse(url).hostname):
-                    return self._json({"error": "https:// 로 시작하는 링크를 붙여 넣어 주세요."}, 400)
+                if url:
+                    try:
+                        url, _h = safety.check_public_url(url)       # 공백·제어문자·내부 주소(공유기·사설망)는 PC 브라우저로 열지 않는다
+                    except ValueError as e:
+                        return self._json({"error": f"https:// 로 시작하는 공개 링크를 붙여 넣어 주세요. ({e})"}, 400)
                 secs = max(20, min(90, int(data.get("seconds") or 45)))
                 title = str(data.get("title") or "").strip()[:60]
                 if not title:
@@ -1062,7 +1222,7 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 try:
                     if self.path == "/api/param":
                         r = assistant.tools.set_channel_param(data.get("ch"), str(data.get("key", "")), data.get("value"),
-                                                             confirmed=bool(data.get("confirmed")))
+                                                             confirmed=_flag(data.get("confirmed")))
                     else:
                         r = assistant.tools.set_effect_mix(data.get("slot"), data.get("value"))
                     self._json({"ok": True, "result": r})
@@ -1081,7 +1241,7 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                     if act == "detect":
                         r = t.detect_feedback()
                     elif act == "apply":
-                        r = t.apply_feedback_notch(data.get("freq_hz"), data.get("cut_db", 6), confirmed=bool(data.get("confirmed")))
+                        r = t.apply_feedback_notch(data.get("freq_hz"), data.get("cut_db", 6), confirmed=_flag(data.get("confirmed")))
                     else:
                         r = t.undo_feedback_notch()
                     self._json({"ok": True, "result": r})
@@ -1098,7 +1258,8 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
             elif self.path == "/api/soundcheck/judge":
                 self._tools_call(lambda t: t.soundcheck_judge(int(data["channel"]), float(data["peak"])))
             elif self.path == "/api/soundcheck/gain":
-                self._tools_call(lambda t: t.set_channel_param(int(data["channel"]), "gain", float(data["value"]), True))
+                # 게인을 크게 올리는 변경은 화면이 사용자에게 확인받은 뒤 confirmed:true 로 보낸다(서버가 무조건 True 로 넘기지 않음)
+                self._tools_call(lambda t: t.set_channel_param(int(data["channel"]), "gain", safety.finite(data["value"], "게인"), _flag(data.get("confirmed"))))
             elif self.path.startswith("/api/scenes/"):
                 self._scenes_post(self.path.rsplit("/", 1)[-1], data)
             elif self.path == "/api/reset":
@@ -1145,9 +1306,10 @@ def main():
 
     assistant = Assistant(ai_client, wing)
     assistant.system_text = build_system(cfg)
-    host = "0.0.0.0"      # 접속 허용 여부는 요청마다 확인(_gate) — 설정을 켜고 끄면 바로 적용
+    host = bind_host(cfg)      # 태블릿 접속을 켜면 0.0.0.0, 아니면 127.0.0.1 (설정을 바꾸면 서버를 다시 연다 — 아래 루프)
     health = Health(assistant, cfg, status, bool(key))
-    state = {"key": key, "cfg": cfg}
+    state = {"key": key, "cfg": cfg, "bind": host,
+             "pair_token": secrets.token_urlsafe(16) if cfg.get("allow_other_devices") else None}
     health.state = state
     # Windows 에서는 기본 설정이면 같은 포트를 두 프로그램이 함께 열 수 있어 막아 둠
     ThreadingHTTPServer.allow_reuse_address = False
@@ -1164,10 +1326,30 @@ def main():
             webbrowser.open(url)
         except Exception:
             pass
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+    state["server"] = server
+    while True:
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            break
+        finally:
+            server.server_close()
+        if not state.pop("rebind", False):
+            break
+        # 태블릿 접속 설정이 바뀜 → 새 주소로 다시 연다(직전 연결의 TIME_WAIT 때문에 잠깐 막힐 수 있어 몇 번 재시도)
+        host = bind_host(state["cfg"])
+        ThreadingHTTPServer.allow_reuse_address = os.name != "nt"    # Windows 에서는 포트 중복 열림 위험이 있어 끔
+        for _ in range(20):
+            try:
+                server = ThreadingHTTPServer((host, port), make_handler(assistant, status, health, state))
+                break
+            except OSError:
+                time.sleep(0.5)
+        else:
+            print(f"{host}:{port} 를 다시 열지 못했습니다. 프로그램을 껐다 켜 주세요.")
+            break
+        state["server"], state["bind"] = server, host
+        print(f"접속 범위를 바꿨습니다: {'같은 와이파이의 기기 허용' if host == '0.0.0.0' else '이 컴퓨터만'}")
 
 
 if __name__ == "__main__":

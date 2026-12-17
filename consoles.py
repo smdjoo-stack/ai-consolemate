@@ -8,6 +8,7 @@
 
 import time
 
+import safety
 import wing_osc
 import x32_fx
 import x32_osc
@@ -102,14 +103,18 @@ class X32Tools(WingTools):
     def _fx_params(self, s, kind):
         out = []
         misses = 0
+        partial = self.__dict__.setdefault("_fx_partial", set())
+        partial.discard(s)
         for p in x32_fx.params_of(kind):
             try:
                 x = self.w._raw_num(f"/fx/{s}/par/{p['n']:02d}")
             except TimeoutError:
                 misses += 1
-                if misses >= 2:         # 이 슬롯은 대답이 없음 — 나머지를 하나씩 기다리지 않고 포기
+                if misses >= 2:         # 연달아 두 번 대답이 없음 — 나머지를 하나씩 기다리지 않고 포기
+                    partial.add(s)      # 일부만 읽었다는 표시 (list_effects·effect_detail 이 결과에 덧붙임)
                     break
                 continue
+            misses = 0                  # 대답이 왔으면 연속 실패 횟수는 다시 0부터
             if x is None:
                 continue
             out.append({"이름": str(p["n"]), "설명": p["name"], "표시값": x32_fx.show(p, x),
@@ -128,9 +133,12 @@ class X32Tools(WingTools):
                 continue
             ps = self._fx_params(s, kind)
             mix = next((p for p in ps if p["설명"].lower().startswith("mix") and p["값"] is not None), None)
-            fx.append({"슬롯": s, "종류": kind, "설명": x32_fx.TYPE_KO.get(kind, kind),
-                       "섞는양_%": mix["값"] if mix else None, "사용처": [], "설정": ps,
-                       "주요": ps[0]["이름"] if ps else None})
+            item = {"슬롯": s, "종류": kind, "설명": x32_fx.TYPE_KO.get(kind, kind),
+                    "섞는양_%": mix["값"] if mix else None, "사용처": [], "설정": ps,
+                    "주요": ps[0]["이름"] if ps else None}
+            if s in self.__dict__.get("_fx_partial", ()):
+                item["일부만_읽음"] = True     # 콘솔이 중간에 대답하지 않아 설정 목록이 다 채워지지 않음
+            fx.append(item)
         return {"이펙트": fx, "안내": "X32/M32 이펙트는 슬롯 1~8. 설정 이름은 번호(예: 2) 또는 영문 이름입니다."}
 
     def effect_detail(self, slot):
@@ -140,8 +148,11 @@ class X32Tools(WingTools):
             raise ToolError("이 슬롯의 이펙트를 읽지 못했습니다.")
         ps = self._fx_params(s, kind)
         mix = next((p for p in ps if p["설명"].lower().startswith("mix") and p["값"] is not None), None)
-        return {"슬롯": s, "종류": kind, "설명": x32_fx.TYPE_KO.get(kind, kind),
-                "섞는양_%": mix["값"] if mix else None, "설정": ps}
+        r = {"슬롯": s, "종류": kind, "설명": x32_fx.TYPE_KO.get(kind, kind),
+             "섞는양_%": mix["값"] if mix else None, "설정": ps}
+        if s in self.__dict__.get("_fx_partial", ()):
+            r["일부만_읽음"] = True            # 콘솔이 중간에 대답하지 않아 설정 목록이 다 채워지지 않음
+        return r
 
     def _fx_set(self, s, kind, p, real):
         addr = f"/fx/{s}/par/{p['n']:02d}"
@@ -180,7 +191,7 @@ class X32Tools(WingTools):
         p = next((q for q in x32_fx.params_of(kind or "") if q["name"].lower().startswith("mix") and q["kind"] != "enum"), None)
         if p is None:
             raise ToolError("이 이펙트는 섞는 양(Mix)을 원격으로 바꿀 수 없습니다. 센드 크기로 조절하세요.")
-        r = self._fx_set(s, kind, p, max(p["lo"], min(p["hi"], float(mix_percent))))
+        r = self._fx_set(s, kind, p, safety.clamp(mix_percent, p["lo"], p["hi"], "섞는 양"))
         return {"슬롯": s, "종류": kind, "이전_%": r["이전"], "현재_%": r["현재"]}
 
     def set_effect_type(self, slot, type, confirmed=False):

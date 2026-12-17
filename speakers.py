@@ -9,6 +9,8 @@ import os
 import threading
 from pathlib import Path
 
+import safety
+
 PATH = Path(os.environ.get("CONSOLEMATE_SPEAKERS") or (Path(__file__).parent / "speakers.json"))
 TYPES = {
     "pa": ("🔊", "메인 스피커(PA)"), "sub": ("🔈", "서브우퍼"), "wedge": ("📢", "바닥 모니터"),
@@ -20,8 +22,14 @@ _lock = threading.Lock()
 
 def load():
     try:
-        return json.loads(PATH.read_text(encoding="utf-8"))
+        data = json.loads(PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("객체가 아님")
+        return data
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError):
+        safety.backup_bad(PATH, "읽기 실패")      # 다음 저장(save_many)이 덮어쓰기 전에 원본 보관
         return {}
 
 

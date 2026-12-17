@@ -5,18 +5,20 @@
 - 설정에서 어떤 자료를 AI가 참고할지 고릅니다. 기본은 내장된 WING 설명서 요약입니다.
 """
 
+import http.client
 import io
-import ipaddress
 import json
 import os
 import re
-import socket
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
+
+import safety
 
 HERE = Path(__file__).parent
 BUILTIN_ID = "builtin-wing"
@@ -42,6 +44,21 @@ def folder():
     return Path(os.environ.get("CONSOLEMATE_MANUALS") or (HERE / "manuals"))
 
 
+MID_RE = re.compile(r"m[0-9a-f]{10}")      # 직접 만든 자료의 id 모양 (add 가 만드는 것과 같음)
+
+
+def _file_of(mid):
+    """직접 만든 자료의 본문 파일 경로. id 모양이 다르거나 manuals 폴더 밖으로 풀리면 ValueError —
+    '../..' 같은 글자가 들어가도 다른 .md 파일을 읽거나 지우지 못하게 하는 한 곳의 관문."""
+    if not isinstance(mid, str) or not MID_RE.fullmatch(mid):
+        raise ValueError("없는 자료입니다.")
+    base = folder().resolve()
+    p = (base / f"{mid}.md").resolve()
+    if p.parent != base:
+        raise ValueError("없는 자료입니다.")
+    return p
+
+
 def _index_path():
     return folder() / "index.json"
 
@@ -49,17 +66,21 @@ def _index_path():
 def list_all():
     try:
         items = json.loads(_index_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        if not isinstance(items, list):
+            raise ValueError("목록이 아님")
+    except FileNotFoundError:
         items = []
-    return [BUILTIN, BUILTIN_X32] + [i for i in items if (folder() / f"{i['id']}.md").exists()]
+    except (OSError, ValueError):
+        safety.backup_bad(_index_path(), "읽기 실패")     # 다음 저장(add/delete)이 색인을 덮어쓰기 전에 보관
+        items = []
+    return [BUILTIN, BUILTIN_X32] + [i for i in items if isinstance(i, dict) and isinstance(i.get("id"), str)
+                                     and MID_RE.fullmatch(i["id"]) and (folder() / f"{i['id']}.md").exists()]
 
 
 def _save_index(items):
     folder().mkdir(exist_ok=True)
     items = [i for i in items if not i.get("builtin")]
-    tmp = _index_path().with_suffix(".tmp")
-    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(_index_path())
+    safety.atomic_write_text(_index_path(), json.dumps(items, ensure_ascii=False, indent=1))
 
 
 def find(mid):
@@ -68,31 +89,30 @@ def find(mid):
 
 def text_of(mid):
     """AI에게 줄 참고 자료 본문."""
-    if not mid or mid in BUILTIN_FILES:
-        p = HERE / BUILTIN_FILES.get(mid or BUILTIN_ID)
-    else:
-        p = folder() / f"{mid}.md"
     try:
+        p = HERE / BUILTIN_FILES.get(mid or BUILTIN_ID) if (not mid or mid in BUILTIN_FILES) else _file_of(mid)
         return p.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, ValueError):
         return ""
 
 
 def delete(mid):
     if mid in BUILTIN_FILES:
         raise ValueError("기본 내장 자료는 지울 수 없습니다.")
+    p = _file_of(mid)                                   # 모양·위치가 맞지 않으면 여기서 ValueError — 아무것도 지우지 않음
     items = [i for i in list_all() if i["id"] != mid]
     _save_index(items)
     try:
-        (folder() / f"{mid}.md").unlink()
+        p.unlink()
     except OSError:
         pass
 
 
 def add(title, model, body, source, pages=None, mid=None):
     mid = mid or ("m" + uuid.uuid4().hex[:10])
+    p = _file_of(mid)                                   # 가져온 백업의 id 도 같은 관문을 지난다
     folder().mkdir(exist_ok=True)
-    (folder() / f"{mid}.md").write_text(body, encoding="utf-8")
+    p.write_text(body, encoding="utf-8")
     items = [i for i in list_all() if i["id"] != mid]
     items.append({"id": mid, "title": title[:80], "model": model[:60], "source": source[:300], "pages": pages,
                   "chars": len(body), "created": time.strftime("%Y-%m-%d %H:%M")})
@@ -154,32 +174,67 @@ def extract(data: bytes, filename: str):
 
 # ---------------------------------------------------------------- 인터넷에서 받기
 def _public_host(host):
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except OSError:
-        raise ValueError("주소의 서버를 찾을 수 없습니다.")
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            raise ValueError("내부 네트워크 주소에서는 받을 수 없습니다.")
+    """(호환용) 이름이 공인 주소로만 풀리는지 — 정본은 safety.is_public_ip / check_public_url."""
+    safety.check_public_url("http://" + host)
+
+
+def _check_peer(sock):
+    """실제로 연결된 상대 주소가 공인 주소인지 확인(이름 → 주소 풀이가 검사 때와 달라지는 DNS 재바인딩 방어)."""
+    ip = sock.getpeername()[0]
+    if not safety.is_public_ip(ip):
+        sock.close()
+        raise ValueError("내부 네트워크 주소에서는 받을 수 없습니다.")
+
+
+class _HTTPConn(http.client.HTTPConnection):
+    def connect(self):
+        super().connect()
+        _check_peer(self.sock)
+
+
+class _HTTPSConn(http.client.HTTPSConnection):
+    def connect(self):
+        super().connect()
+        _check_peer(self.sock)
+
+
+class _Http(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_HTTPConn, req)
+
+
+class _Https(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_HTTPSConn, req, context=self._context)
+
+
+class _Redirect(urllib.request.HTTPRedirectHandler):
+    """리다이렉트를 따라가기 '전에' 새 주소를 검사한다(받은 뒤 검사하면 이미 내부 서버에 요청이 나간 뒤)."""
+    max_redirections = 5
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        safety.check_public_url(urljoin(req.full_url, newurl))     # 형식·공인 주소가 아니면 ValueError 로 중단
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def download(url: str):
-    """공식 설명서 PDF 받기 (PDF만, 80 MB 이하). 실행하지 않고 글자만 읽습니다."""
-    u = urlparse(url.strip())
-    if u.scheme not in ("http", "https") or not u.hostname:
-        raise ValueError("http(s) 주소가 아닙니다.")
-    _public_host(u.hostname)
+    """공식 설명서 PDF 받기 (PDF만, 80 MB 이하). 실행하지 않고 글자만 읽습니다.
+    처음 주소와 리다이렉트로 이어지는 모든 주소, 그리고 실제로 연결된 상대 주소가 공인 주소여야 합니다."""
+    url, _host = safety.check_public_url(url)
+    opener = urllib.request.build_opener(_Http, _Https, _Redirect)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (AI-ConsoleMate manual reader)"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            _public_host(urlparse(r.geturl()).hostname or "")
+        with opener.open(req, timeout=30) as r:
             size = int(r.headers.get("Content-Length") or 0)
             if size > MAX_FILE:
                 raise ValueError("파일이 너무 큽니다(80 MB 초과).")
             data = r.read(MAX_FILE + 1)
     except ValueError:
         raise
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, ValueError):
+            raise e.reason
+        raise ValueError(f"받지 못했습니다: {e}")
     except Exception as e:
         raise ValueError(f"받지 못했습니다: {e}")
     if len(data) > MAX_FILE:

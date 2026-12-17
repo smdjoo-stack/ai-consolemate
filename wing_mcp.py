@@ -23,7 +23,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
 import consoles
-from wing_tools import TOOLS
+from wing_tools import TOOLS, WRITE_METHODS
 
 BASE_RULES = """교회 예배 음향 콘솔(Behringer WING / X32 / Midas M32)을 조작하는 'AI 콘솔메이트' 도구입니다. 사용자는 음향 비전문가 봉사자일 수 있습니다.
 - 쉬운 한국어로 짧게 답하고, 전문 용어는 처음 나올 때 한 줄로 풀어 주세요.
@@ -110,7 +110,13 @@ def _run(name, args):
         return manual_text((args or {}).get("keyword", "")), False
     out, is_err = tools().run(name, args or {})
     if is_err and "응답 없음" in out:         # 콘솔 IP가 바뀌었을 수 있음 → 다시 찾아 한 번 더
-        out, is_err = tools(refresh=True).run(name, args or {})
+        if name in WRITE_METHODS:
+            # 값을 바꾸는 도구는 다시 실행하지 않는다 — 시간 초과는 '쓴 뒤 응답만 못 받은' 경우일 수 있어
+            # 다시 실행하면 같은 변경(예: 페이더 +3 dB)이 두 번 적용된다. 연결만 새로 찾아 두고 사람이 확인하게 한다.
+            tools(refresh=True)
+            out += "\n(값을 바꾸는 작업이라 자동으로 다시 시도하지 않았습니다. 콘솔이 이미 바뀌었을 수 있으니 현재 값을 확인한 뒤 필요하면 다시 요청하세요.)"
+        else:
+            out, is_err = tools(refresh=True).run(name, args or {})
     return out, is_err
 
 

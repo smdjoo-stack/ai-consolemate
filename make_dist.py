@@ -5,7 +5,10 @@
 결과: dist/AI콘솔메이트_YYYYMMDD.zip
 """
 
+import ast
 import json
+import os
+import re
 import time
 import zipfile
 from pathlib import Path
@@ -14,10 +17,45 @@ HERE = Path(__file__).parent
 FILES = [
     "app.py", "wing_osc.py", "wing_tools.py", "scenes.py", "speakers.py", "manuals.py", "consoles.py", "x32_osc.py", "gemini.py", "voice_eq.py", "tones.py", "claude_sub.py", "compressor.py", "refsong.py",
     "wing_simulator.py", "x32_simulator.py", "wing_mcp.py",
-    "wing_knowledge.md", "index.html", "requirements.txt", "start.bat", "install.bat", "실행.bat",
+    "x32_fx.py", "x32_fx_params.json", "qr.py", "church_setup.py", "safety.py",
+    "wing_knowledge.md", "x32_knowledge.md", "index.html", "requirements.txt", "start.bat", "install.bat", "실행.bat",
     "테스트(콘솔없이).bat", "README.md", "LICENSE",
 ]
 NEVER = {"config.json", "scenes.json", "speakers.json", "tones.json"}     # 교회별 정보 — 절대 넣지 않음
+
+# 실제 키 모양 (설명 글자는 통과)
+REAL_KEY = re.compile(rb"sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}")
+
+
+def check_closure():
+    """FILES 안의 .py 가 쓰는 같은 폴더 모듈·데이터 파일이 전부 FILES 에 있는지 확인(빠지면 배포판이 실행 안 됨)."""
+    have = set(FILES)
+    missing = set()
+    for f in FILES:
+        if not f.endswith(".py"):
+            continue
+        tree = ast.parse((HERE / f).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [a.name.split(".")[0] + ".py" for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                names = [node.module.split(".")[0] + ".py"]
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                names = [node.value]      # 파일 이름 글자(예: "x32_fx_params.json")
+            for n in names:
+                if len(n) > 80 or "/" in n or "\n" in n or n in have or n in NEVER or n == "make_dist.py":
+                    continue          # 긴 글·경로 글자는 파일 이름이 아님
+                if (HERE / n).is_file():
+                    missing.add(n)
+    if missing:
+        raise SystemExit(f"배포판에 빠진 파일(FILES 에 추가 필요): {sorted(missing)}")
+
+
+def publish(tmp, final):
+    """검사를 통과한 뒤에만 최종 이름으로 내놓는다."""
+    os.replace(tmp, final)
+
 
 FIRST = """AI 콘솔메이트 설치 방법
 ========================
@@ -46,14 +84,31 @@ def main():
     stamp = time.strftime("%Y%m%d")
     out_dir = HERE / "dist"
     out_dir.mkdir(exist_ok=True)
-    zpath = out_dir / f"AI콘솔메이트_{stamp}.zip"
+    final = out_dir / f"AI콘솔메이트_{stamp}.zip"
+    zpath = out_dir / f".만드는중_{os.getpid()}.zip"      # 검사 끝나기 전에는 최종 이름으로 두지 않음
     root = "AI콘솔메이트"
     missing = [f for f in FILES if not (HERE / f).exists()]
     if missing:
         raise SystemExit(f"빠진 파일: {missing}")
+    check_closure()
+    try:
+        _build_general(zpath, root)
+    except BaseException:
+        zpath.unlink(missing_ok=True)       # 검사에 걸린 결과물은 남기지 않음
+        raise
+    publish(zpath, final)
+    zpath = final
+    with zipfile.ZipFile(zpath) as z:
+        names = z.namelist()
+    print(f"만들었습니다: {zpath}  ({zpath.stat().st_size // 1024} KB, 파일 {len(names)}개)")
+    print("우리 교회 API 키·예배 순서·스피커 이름표·교회 메모는 들어 있지 않습니다.")
+
+
+def _build_general(zpath, root):
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
         for f in FILES:
-            assert f not in NEVER
+            if f in NEVER:
+                raise RuntimeError(f"교회별 파일이 목록에 있음: {f}")
             z.write(HERE / f, f"{root}/{f}")
         # 빈 기본 설정 (처음 켜면 설정 마법사가 열림)
         z.writestr(f"{root}/config.json", json.dumps({
@@ -64,10 +119,11 @@ def main():
     with zipfile.ZipFile(zpath) as z:
         names = z.namelist()
         cfg = json.loads(z.read(f"{root}/config.json"))
-        assert cfg["anthropic_api_key"] == "", "API 키가 들어감!"
-        assert not any(n.endswith(("scenes.json", "speakers.json", "tones.json")) or "/manuals/" in n for n in names), "교회 설정이 들어감!"
-    print(f"만들었습니다: {zpath}  ({zpath.stat().st_size // 1024} KB, 파일 {len(names)}개)")
-    print("우리 교회 API 키·예배 순서·스피커 이름표·교회 메모는 들어 있지 않습니다.")
+        if cfg.get("anthropic_api_key") or cfg.get("google_api_key"):
+            raise RuntimeError("API 키가 들어감!")
+        if any(n.endswith(("scenes.json", "speakers.json", "tones.json")) or "/manuals/" in n for n in names):
+            raise RuntimeError("교회 설정이 들어감!")
+        _scan_keys(z, names)
 
 
 CHURCH_FIRST = """AI 콘솔메이트 — 우리 교회 설정 포함판 (다른 PC로 옮기기)
@@ -106,11 +162,34 @@ def main_church():
         cfg = {}
     church = (cfg.get("church_name") or "우리교회").strip()
     safe = "".join(c for c in church if c.isalnum() or c in " _-").strip().replace(" ", "_") or "우리교회"
-    zpath = out_dir / f"AI콘솔메이트_{safe}용_{stamp}.zip"
+    final = out_dir / f"AI콘솔메이트_{safe}용_{stamp}.zip"
+    zpath = out_dir / f".만드는중_{os.getpid()}.zip"      # 검사 끝나기 전에는 최종 이름으로 두지 않음
     root = "AI콘솔메이트"
+    check_closure()
     new_cfg = {k: cfg[k] for k in KEEP_CFG if k in cfg}
     new_cfg.update(anthropic_api_key="", google_api_key="", wing_ip="", open_browser=True)   # IP는 자동 찾기
     included = []
+    try:
+        _build_church(zpath, root, new_cfg, included)
+    except BaseException:
+        zpath.unlink(missing_ok=True)       # 검사에 걸린 결과물은 남기지 않음
+        raise
+    publish(zpath, final)
+    zpath = final
+    with zipfile.ZipFile(zpath) as z:
+        names = z.namelist()
+    print(f"만들었습니다: {zpath}  ({zpath.stat().st_size // 1024} KB, 파일 {len(names)}개)")
+    print(f"교회 설정 포함: {church} · " + (", ".join(included) if included else "(추가 설정 파일 없음)"))
+    print("API 키는 넣지 않았습니다.")
+
+
+def _scan_keys(z, names):
+    for n in names:
+        if n.endswith((".json", ".txt", ".md", ".py", ".html")) and REAL_KEY.search(z.read(n)):
+            raise RuntimeError(f"키가 들어간 파일: {n}")
+
+
+def _build_church(zpath, root, new_cfg, included):
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
         for f in FILES:
             z.write(HERE / f, f"{root}/{f}")
@@ -127,18 +206,13 @@ def main_church():
                     included.append(f"manuals/{p.name}")
         z.writestr(f"{root}/처음_읽어주세요.txt", CHURCH_FIRST)
     # 안전 확인: 키가 들어가지 않았는지
+    # 안전 확인: 키가 들어가지 않았는지 (assert 는 python -O 에서 꺼지므로 명시적 예외)
     with zipfile.ZipFile(zpath) as z:
         names = z.namelist()
         c2 = json.loads(z.read(f"{root}/config.json"))
-        assert not c2.get("anthropic_api_key") and not c2.get("google_api_key"), "API 키가 들어감!"
-        import re
-        real_key = re.compile(rb"sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}")     # 실제 키 모양 (설명 글자는 통과)
-        for n in names:
-            if n.endswith((".json", ".txt", ".md", ".py", ".html")):
-                assert not real_key.search(z.read(n)), f"키가 들어간 파일: {n}"
-    print(f"만들었습니다: {zpath}  ({zpath.stat().st_size // 1024} KB, 파일 {len(names)}개)")
-    print(f"교회 설정 포함: {church} · " + (", ".join(included) if included else "(추가 설정 파일 없음)"))
-    print("API 키는 넣지 않았습니다.")
+        if c2.get("anthropic_api_key") or c2.get("google_api_key"):
+            raise RuntimeError("API 키가 들어감!")
+        _scan_keys(z, names)
 
 
 if __name__ == "__main__":

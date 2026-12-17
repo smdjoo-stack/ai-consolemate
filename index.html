@@ -2609,7 +2609,7 @@ function renderScenes() {
     list.innerHTML = scenes.scenes.map((s, i) => {
       const st = s.diff === 0 ? '<span class="sc-state match">✓ 지금 상태</span>'
         : s.diff == null ? '<span class="sc-state">확인 중</span>' : `<span class="sc-state">${s.diff}곳 다름</span>`;
-      return `<div class="scene ${s.id === scenes.active ? 'active' : ''}" style="--sc:${s.color || '#8b6cff'}" data-id="${s.id}">
+      return `<div class="scene ${s.id === scenes.active ? 'active' : ''}" style="--sc:${esc(s.color || '#8b6cff')}" data-id="${esc(s.id)}">
         <button class="sc-main" title="${esc(s.name)}(으)로 전환 (Alt+${i + 1})">
           <span class="sc-num">${i + 1}</span><span><span class="sc-name">${esc(s.name)}${s.lineup ? `<span class="sc-tag">${esc(s.lineup)}</span>` : ''}</span>${st}</span></button>
         <button class="sc-more" title="이름 바꾸기·다시 저장·삭제" aria-label="${esc(s.name)} 편집">⋯</button></div>`;
@@ -2733,7 +2733,7 @@ async function openSuggest() {
   const lst = a => a.length ? a.join(', ') : '없음';
   openDialog(`
     <header><h3>🎯 지금 편성과 가장 닮은 예배 순서</h3><p>지금 켜져 있는 채널 ${r['지금_켜진_채널_수']}개를 기준으로 비교했어요. 콘솔은 바꾸지 않았어요.</p></header>
-    <div class="body">${r['추천'].map((x, i) => `<div class="scv" data-id="${x.id}">
+    <div class="body">${r['추천'].map((x, i) => `<div class="scv" data-id="${esc(x.id)}">
         <b>${i + 1}. ${esc(x['이름'])}</b>${x['편성'] ? `<span class="sc-tag">${esc(x['편성'])}</span>` : ''} — 일치 <b>${x['일치율_%']}%</b>
         <div class="muted" style="font-size:12.5px">기준엔 켜짐·지금 꺼짐: ${esc(lst(x['기준엔_켜짐_지금은_꺼짐']))}<br>지금 켜짐·기준엔 없음: ${esc(lst(x['지금은_켜짐_기준엔_없음']))}</div>
         <div style="margin-top:6px"><button type="button" class="sgc">자세히 비교</button> <button type="button" class="sga primary">이 순서로 전환…</button></div></div>`).join('')}
@@ -2782,7 +2782,8 @@ async function openSoundcheck() {
     let busy = false;      // 이전 요청이 안 끝났으면 새로 보내지 않음 (요청이 쌓여 멈추는 것 방지)
     timer = setInterval(async () => {
       if (busy) return; busy = true;
-      let m; try { m = await (await fetch('/api/meters', { cache: 'no-store' })).json(); } catch (e) { busy = false; return; } finally { busy = false; }
+      const ac = new AbortController(), to = setTimeout(() => ac.abort(), 2500);   // 응답이 안 오면 2.5초 뒤 끊어서 busy 가 영영 true 로 남지 않게
+      let m; try { m = await (await fetch('/api/meters', { cache: 'no-store', signal: ac.signal })).json(); } catch (e) { return; } finally { clearTimeout(to); busy = false; }
       if (!m.channels) { liveEl.textContent = m.error || '미터를 읽지 못했어요'; return; }
       const c = chans[idx]; const x = m.channels.find(y => y.ch === c.ch); if (!x) return;
       live = x.db; bar.style.width = Math.max(0, Math.min(100, (live + 100) / 1.1)) + '%';
@@ -2803,7 +2804,7 @@ async function openSoundcheck() {
       b.onclick = async () => {
         const c = chans[idx], r = res[c.ch];
         if (!confirm(`${c.ch}번 ${c.name} 게인을 ${r['지금_게인_dB']} → ${r['제안_게인_dB']} dB 로 바꿀까요?`)) return;
-        try { await post('/api/soundcheck/gain', { channel: c.ch, value: r['제안_게인_dB'] }); c.gain = r['제안_게인_dB']; delete res[c.ch]; render(); toast('게인을 바꿨어요. 다시 한 번 재 보세요.'); }
+        try { await post('/api/soundcheck/gain', { channel: c.ch, value: r['제안_게인_dB'], confirmed: true }); c.gain = r['제안_게인_dB']; delete res[c.ch]; render(); toast('게인을 바꿨어요. 다시 한 번 재 보세요.'); }
         catch (e) { toast(e.message, true); }
       };
     }

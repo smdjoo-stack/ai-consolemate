@@ -14,6 +14,7 @@ import socket
 import threading
 import time
 
+import safety
 from wing_osc import encode, decode
 
 OSC_PORT = 10023
@@ -40,7 +41,7 @@ def fader_to_db(f):
 
 
 def db_to_fader(db):
-    db = float(db)
+    db = safety.finite(db, "레벨")      # NaN 이면 아래 계산이 1.0(+10 dB)이 되므로 먼저 거부
     if db <= -90:
         return 0.0
     if db < -60:
@@ -55,11 +56,11 @@ def db_to_fader(db):
 
 
 def _lin(v, lo, hi):
-    return max(0.0, min(1.0, (float(v) - lo) / (hi - lo)))
+    return max(0.0, min(1.0, (safety.finite(v, "값") - lo) / (hi - lo)))
 
 
 def _log(v, lo, hi):
-    v = max(min(lo, hi), min(max(lo, hi), float(v)))
+    v = max(min(lo, hi), min(max(lo, hi), safety.finite(v, "값")))
     return max(0.0, min(1.0, math.log(v / lo) / math.log(hi / lo)))
 
 
@@ -191,6 +192,7 @@ class X32Client:
         self.host = host
         self.port = port
         self.timeout = timeout
+        self._tl = threading.local()      # 스레드별 임시 짧은 대기 시간(set_quick) — 다른 스레드의 요청 대기 시간을 바꾸지 않음
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.bind(("", 0))
         self._lock = threading.Lock()
@@ -208,11 +210,23 @@ class X32Client:
         finally:
             self._sock.setblocking(True)
 
+    def set_quick(self, seconds):
+        """이 스레드의 응답 대기 시간을 잠시 줄인다(없는 항목을 훑을 때). 이전 값을 돌려주니 restore_quick 에 넘길 것."""
+        prev = getattr(self._tl, "timeout", None)
+        self._tl.timeout = seconds
+        return prev
+
+    def restore_quick(self, prev):
+        self._tl.timeout = prev
+
+    def _wait(self):
+        return getattr(self._tl, "timeout", None) or self.timeout
+
     def raw_get(self, address, args=()):
         with self._lock:
             self._drain()
             self._sock.sendto(encode(address, list(args)), (self.host, self.port))
-            deadline = time.time() + self.timeout
+            deadline = time.time() + self._wait()
             while True:
                 remaining = deadline - time.time()
                 if remaining <= 0:
@@ -220,9 +234,11 @@ class X32Client:
                                        "콘솔 IP와 네트워크 연결을 확인하세요.")
                 self._sock.settimeout(remaining)
                 try:
-                    data, _ = self._sock.recvfrom(4096)
+                    data, sender = self._sock.recvfrom(4096)
                 except (socket.timeout, ConnectionResetError):
                     continue
+                if not safety.from_console(sender, self.host):
+                    continue                  # 콘솔이 아닌 기기가 보낸 응답은 무시
                 try:
                     addr, args = decode(data)
                 except Exception:
@@ -313,9 +329,9 @@ class X32Client:
         if kind == "fader":
             return float(db_to_fader(value))
         if kind == "onmute":
-            return 0 if float(value) >= 0.5 else 1
+            return 0 if safety.finite(value, "값") >= 0.5 else 1
         if kind == "bool":
-            return 1 if float(value) >= 0.5 else 0
+            return 1 if safety.finite(value, "값") >= 0.5 else 0
         if kind == "lin":
             return float(_lin(value, *extra))
         if kind == "log":
@@ -327,13 +343,14 @@ class X32Client:
                 if value not in extra:
                     raise ValueError(f"고를 수 있는 값: {', '.join(extra)}")
                 return extra.index(value)
-            return int(value)
+            return int(safety.finite(value, "값"))
         if kind == "ratio":
-            v = float(value)
+            v = safety.finite(value, "값")
             return min(range(len(RATIOS)), key=lambda i: abs(RATIOS[i] - v))
         raise Unsupported("X32에서 바꿀 수 없는 항목입니다.")
 
     def send(self, address: str, value):
+        safety.check_addr(address)
         r = translate(address)
         if r is None or r[0] in ("const", "srcgrp", "srcnum"):
             if r and r[0] == "const" and float(value or 0) == float(r[2] or 0):
@@ -435,11 +452,13 @@ class MeterStream:
                     self._send(pth)
                 renewed = time.time()
             try:
-                data, _ = sock.recvfrom(8192)
+                data, sender = sock.recvfrom(8192)
             except (socket.timeout, ConnectionResetError):
                 continue
             except OSError:
                 break
+            if not safety.from_console(sender, self.host):
+                continue
             try:
                 addr, args = decode(data)
             except Exception:

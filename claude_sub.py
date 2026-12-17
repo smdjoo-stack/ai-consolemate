@@ -66,14 +66,23 @@ def start_login():
     subprocess.Popen([cli, "auth", "login"], env=_env(), creationflags=flags, cwd=str(HERE))
 
 
-def _mcp_config_file():
+def _mcp_config_file(workdir):
+    """MCP 설정 파일을 이 호출 전용 비공개 폴더(workdir)에 쓴다 — 누구나 쓸 수 있는 고정 경로(/tmp/consolemate_mcp.json)에
+    두면 같은 컴퓨터의 다른 사용자가 미리 만들어 둔 파일로 명령을 바꿔치기할 수 있다."""
     py = os.environ.get("CONSOLEMATE_PYTHON") or shutil.which("python") or ""
     import sys
     py = sys.executable or py
     cfg = {"mcpServers": {SERVER: {"command": py, "args": [str(HERE / "wing_mcp.py")], "env": {"PYTHONIOENCODING": "utf-8"}}}}
-    p = Path(tempfile.gettempdir()) / "consolemate_mcp.json"
+    p = Path(workdir) / "mcp.json"
     p.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
     return str(p)
+
+
+def safe_prompt(text):
+    """`-p 글` 의 글이 '-' 로 시작하면 CLI 가 옵션으로 읽을 수 있다(예: '--dangerously-skip-permissions').
+    앞에 공백 한 칸을 붙여 항상 '글'로 읽히게 한다 — 질문 내용은 그대로."""
+    t = str(text)
+    return " " + t if t.lstrip(" ").startswith("-") else t
 
 
 class SubscriptionClient:
@@ -90,19 +99,25 @@ class SubscriptionClient:
         cli = find_cli()
         if not cli:
             return {"reply": "Claude 앱(Claude Code)을 찾지 못했습니다.", "actions": [], "_error": "Claude 앱 없음"}
-        sp = Path(tempfile.gettempdir()) / "consolemate_system.txt"
-        sp.write_text(system_text, encoding="utf-8")
-        cmd = [cli, "-p", user_text, "--output-format", "stream-json", "--verbose",
-               "--mcp-config", _mcp_config_file(), "--strict-mcp-config",
-               "--tools", "", "--allowedTools", f"mcp__{SERVER}",
-               "--append-system-prompt-file", str(sp), "--max-turns", "20"]
-        if self.session_id:
-            cmd += ["--resume", self.session_id]
+        # 호출마다 새 비공개 폴더(mkdtemp 는 소유자만 접근) — 설정·안내문 파일을 두고, 실행 위치(cwd)도 여기로 한다.
+        # cwd 가 /tmp 이면 다른 사용자가 /tmp 에 심어 둔 .mcp.json·CLAUDE.md 를 Claude Code 가 읽을 수 있다.
+        workdir = tempfile.mkdtemp(prefix="consolemate_")
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=timeout, env=_env(), cwd=tempfile.gettempdir(), creationflags=NO_WINDOW)
-        except subprocess.TimeoutExpired:
-            return {"reply": "답이 너무 오래 걸려 멈췄습니다. 다시 말씀해 주세요.", "actions": [], "_error": "구독 응답 시간 초과"}
+            sp = Path(workdir) / "system.txt"
+            sp.write_text(system_text, encoding="utf-8")
+            cmd = [cli, "-p", safe_prompt(user_text), "--output-format", "stream-json", "--verbose",
+                   "--mcp-config", _mcp_config_file(workdir), "--strict-mcp-config",
+                   "--tools", "", "--allowedTools", f"mcp__{SERVER}",
+                   "--append-system-prompt-file", str(sp), "--max-turns", "20"]
+            if self.session_id:
+                cmd += ["--resume", self.session_id]
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                   timeout=timeout, env=_env(), cwd=workdir, creationflags=NO_WINDOW)
+            except subprocess.TimeoutExpired:
+                return {"reply": "답이 너무 오래 걸려 멈췄습니다. 다시 말씀해 주세요.", "actions": [], "_error": "구독 응답 시간 초과"}
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
         actions, result = [], None
         for line in (r.stdout or "").splitlines():
             try:

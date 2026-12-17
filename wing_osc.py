@@ -5,10 +5,13 @@
 - 외부 라이브러리 없이 파이썬 표준 라이브러리만 사용합니다.
 """
 
+import math
 import socket
 import struct
 import threading
 import time
+
+import safety
 
 OSC_PORT = 2223
 DISCOVERY_PORT = 2222
@@ -30,6 +33,8 @@ def encode(address: str, args=()) -> bytes:
             tags += "i"
             data += struct.pack(">i", a)
         elif isinstance(a, float):
+            if not math.isfinite(a):
+                raise ValueError("NaN·무한대는 콘솔로 보낼 수 없습니다.")      # 전송 경계의 마지막 방어선
             tags += "f"
             data += struct.pack(">f", a)
         elif isinstance(a, str):
@@ -241,8 +246,10 @@ class WingMeterStream:
                         break
                 if udp in r:
                     try:
-                        pkt, _ = udp.recvfrom(8192)
+                        pkt, sender = udp.recvfrom(8192)
                     except (socket.timeout, ConnectionResetError):
+                        continue
+                    if not safety.from_console(sender, self.host):
                         continue
                     rid, vals = parse_meter_packet(pkt)
                     spec = METER_REQUESTS.get(rid)
@@ -288,6 +295,7 @@ class WingClient:
         self.host = host
         self.port = port
         self.timeout = timeout
+        self._tl = threading.local()      # 스레드별 임시 짧은 대기 시간(set_quick) — 다른 스레드의 요청 대기 시간을 바꾸지 않음
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.bind(("", 0))
         self._lock = threading.Lock()
@@ -310,12 +318,24 @@ class WingClient:
         finally:
             self._sock.setblocking(True)
 
+    def set_quick(self, seconds):
+        """이 스레드의 응답 대기 시간을 잠시 줄인다(없는 항목을 훑을 때). 이전 값을 돌려주니 restore_quick 에 넘길 것."""
+        prev = getattr(self._tl, "timeout", None)
+        self._tl.timeout = seconds
+        return prev
+
+    def restore_quick(self, prev):
+        self._tl.timeout = prev
+
+    def _wait(self):
+        return getattr(self._tl, "timeout", None) or self.timeout
+
     def get(self, address: str):
         """값 조회. 응답 값 리스트를 돌려주고, 응답이 없으면 TimeoutError."""
         with self._lock:
             self._drain()
             self._sock.sendto(encode(address), (self.host, self.port))
-            deadline = time.time() + self.timeout
+            deadline = time.time() + self._wait()
             while True:
                 remaining = deadline - time.time()
                 if remaining <= 0:
@@ -325,9 +345,11 @@ class WingClient:
                     )
                 self._sock.settimeout(remaining)
                 try:
-                    data, _ = self._sock.recvfrom(4096)
+                    data, sender = self._sock.recvfrom(4096)
                 except (socket.timeout, ConnectionResetError):
                     continue
+                if not safety.from_console(sender, self.host):
+                    continue                  # 콘솔이 아닌 기기가 보낸 응답은 무시(가짜 응답으로 값이 바뀐 것처럼 보이게 하는 것 방지)
                 try:
                     addr, args = decode(data)
                 except Exception:
@@ -337,13 +359,17 @@ class WingClient:
 
     def send(self, address: str, value):
         """값만 보내고 응답을 기다리지 않음 (페이더를 부드럽게 움직일 때 사용)."""
+        safety.check_addr(address)
+        packet = encode(address, [value])      # 전송 전에 NaN·무한대를 거른다(encode 가 ValueError)
         with self._lock:
-            self._sock.sendto(encode(address, [value]), (self.host, self.port))
+            self._sock.sendto(packet, (self.host, self.port))
 
     def set(self, address: str, value):
         """값 설정 후 다시 조회해서 실제로 바뀐 값을 돌려줍니다."""
+        safety.check_addr(address)
+        packet = encode(address, [value])
         with self._lock:
-            self._sock.sendto(encode(address, [value]), (self.host, self.port))
+            self._sock.sendto(packet, (self.host, self.port))
         time.sleep(0.02)
         return self.get(address)
 

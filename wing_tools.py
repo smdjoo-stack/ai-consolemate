@@ -3,11 +3,12 @@
 import json
 import time
 
+import safety
 from wing_osc import WingClient, number_of, text_of
 
 LIMITS = {"ch": 40, "aux": 8, "bus": 16, "main": 4, "mtx": 8, "dca": 16}
 KIND_KO = {"ch": "채널", "aux": "AUX", "bus": "버스", "main": "메인", "mtx": "매트릭스", "dca": "DCA"}
-MAX_RAISE_DB = 10.0  # 한 번에 이보다 크게 올리려면 사용자 확인 필요
+MAX_RAISE_DB = safety.MAX_RAISE_DB  # 한 번에 이보다 크게 올리려면 사용자 확인 필요 (정본: safety.py)
 
 KIND_ENUM = list(LIMITS.keys())
 
@@ -520,9 +521,23 @@ class NeedConfirm(ToolError):
     """큰 폭 증가 - 사용자 확인 필요"""
 
 
+# 콘솔 값을 바꾸는 공개 메서드 — 화면 서버의 여러 요청·MCP 가 동시에 불러도 한 번에 하나씩 실행(safety.WRITE_LOCK).
+# 읽기(미터·목록 등)는 잠그지 않아 장면을 부드럽게 내리는 동안에도 화면이 멈추지 않는다.
+WRITE_METHODS = ("set_send", "set_fader", "adjust_fader", "set_mute", "set_low_cut", "set_main_send", "control", "set_channel_param",
+                 "set_effect_param", "set_effect_mix", "set_effect_type", "set_channel_input", "set_output_routing", "undo_routing",
+                 "apply_state", "set_channel_name", "apply_setup", "undo_setup", "save_scene", "recall_scene", "voice_eq_preset",
+                 "voice_eq_tweak", "set_dyn_raw", "comp_preset", "comp_tweak", "tone_preset", "tone_save", "apply_feedback_notch",
+                 "undo_feedback_notch", "set_dca_assign", "set_output_patch", "save_console_scene", "set_scene_safes",
+                 "recall_console_scene")
+
+
 class WingTools:
     LIMITS = LIMITS
     family = "wing"
+
+    def __init_subclass__(cls, **kw):      # X32Tools 처럼 같은 이름을 다시 정의한 쪽도 똑같이 잠근다
+        super().__init_subclass__(**kw)
+        safety.serialize_methods(cls, WRITE_METHODS)
     model_label = "WING"
 
     def __init__(self, client: WingClient):
@@ -559,7 +574,24 @@ class WingTools:
 
     @staticmethod
     def _clamp(db):
-        return max(-144.0, min(10.0, float(db)))
+        try:
+            return safety.level_db(db)          # NaN·무한대는 거부 (clamp 하면 NaN 이 +10 dB 가 됨)
+        except ValueError as e:
+            raise ToolError(str(e))
+
+    @staticmethod
+    def _fin(v, what="값"):
+        try:
+            return safety.finite(v, what)
+        except ValueError as e:
+            raise ToolError(str(e))
+
+    @staticmethod
+    def _raw(v, what="값"):
+        try:
+            return safety.raw_value(v, what)
+        except ValueError as e:
+            raise ToolError(str(e))
 
     # -------------------------------------------------- tools
     def list_strips(self, kind):
@@ -600,7 +632,7 @@ class WingTools:
         if level_db is not None:
             cur = self._num(f"{base}/lvl")
             target = self._clamp(level_db)
-            if cur is not None and target - max(cur, -20.0) > MAX_RAISE_DB and not confirmed:
+            if safety.raise_needs_confirm(cur, target) and not confirmed:
                 raise ToolError(f"센드를 한 번에 {MAX_RAISE_DB:.0f} dB 넘게 올리는 변경입니다 "
                                 f"(현재 {self._db(cur)} → {target} dB). 하울링 위험이 있으니 사용자에게 확인받은 뒤 confirmed=true 로 다시 호출하세요.")
             result["이전_레벨_dB"] = self._db(cur)
@@ -613,7 +645,7 @@ class WingTools:
         base = self._check(kind, index)
         cur = self._num(f"{base}/fdr")
         target = self._clamp(db)
-        if cur is not None and target - max(cur, -20.0) > MAX_RAISE_DB and not confirmed:
+        if safety.raise_needs_confirm(cur, target) and not confirmed:
             raise ToolError(f"페이더를 한 번에 {MAX_RAISE_DB:.0f} dB 넘게 올리는 변경입니다 "
                             f"(현재 {self._db(cur)} → {target} dB). 사용자에게 확인받은 뒤 confirmed=true 로 다시 호출하세요.")
         new = number_of(self.w.set(f"{base}/fdr", target))
@@ -625,8 +657,11 @@ class WingTools:
         cur = self._num(f"{base}/fdr")
         if cur is None:
             raise ToolError("현재 페이더 값을 읽지 못했습니다.")
-        start = max(cur, -60.0) if delta_db > 0 else cur
-        return self.set_fader(kind, index, start + float(delta_db), confirmed=confirmed or delta_db <= MAX_RAISE_DB)
+        delta = self._fin(delta_db, "조절량")
+        # 꺼져 있던(-∞) 채널만 -60 dB 에서 시작(꺼진 채널 살리기). 그 밖에는 실제 현재 값에서 출발하고,
+        # 확인이 필요한지는 set_fader 가 실제 레벨 차이로 판단한다(요청한 delta 크기만 보고 자동 확인하지 않음).
+        start = -60.0 if (delta > 0 and cur <= safety.SILENCE_DB) else cur
+        return self.set_fader(kind, index, start + delta, confirmed=confirmed)
 
     def set_mute(self, kind, index, muted, confirmed=False):
         base = self._check(kind, index)
@@ -639,7 +674,7 @@ class WingTools:
         base = self._check("ch", channel)
         result = {"채널": channel, "이름": self._name("ch", channel)}
         if freq_hz is not None:
-            f = max(20.0, min(2000.0, float(freq_hz)))
+            f = safety.clamp(self._fin(freq_hz, "주파수"), 20.0, 2000.0)
             result["주파수_Hz"] = round(number_of(self.w.set(f"{base}/flt/lcf", f)) or f)
         result["로우컷"] = bool(number_of(self.w.set(f"{base}/flt/lc", 1 if on else 0)))
         return result
@@ -722,7 +757,7 @@ class WingTools:
     def _guarded_set(self, address, target, confirmed, what):
         cur = self._num(address)
         target = self._clamp(target)
-        if cur is not None and target - max(cur, -20.0) > MAX_RAISE_DB and not confirmed:
+        if safety.raise_needs_confirm(cur, target) and not confirmed:
             raise NeedConfirm(f"{what}을(를) 한 번에 {MAX_RAISE_DB:.0f} dB 넘게 올립니다 "
                               f"({self._db(cur)} → {round(target, 1)} dB). 하울링 위험이 있습니다.")
         return self._db(cur), self._db(number_of(self.w.set(address, target)))
@@ -827,7 +862,7 @@ class WingTools:
               "USB": "USB", "CRD": "확장 카드", "MOD": "내부 모듈", "SC": "StageConnect", "AES": "AES/EBU", "OFF": "없음",
               "BUS": "버스", "MAIN": "메인", "MTX": "매트릭스", "MON": "모니터(헤드폰·스피커)", "USR": "User Signal",
               "OSC": "테스트 신호", "PLAY": "USB 재생", "CH": "채널", "AUXC": "Aux 채널"}
-    EQ_BANDS = [("l", "로우"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("h", "하이")]
+    CH_EQ_BANDS = [("l", "로우"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("h", "하이")]   # 채널 EQ 밴드 목록 (아래 EQ_BANDS 는 메인 EQ 밴드 "개수"라 이름을 나눔)
 
     def _txt(self, address):
         try:
@@ -868,7 +903,7 @@ class WingTools:
         d["게이트"] = {"켜짐": bool(n(f"/ch/{ch}/gate/on")), "종류": self._txt(f"/ch/{ch}/gate/mdl") or ""}
         eq = {"켜짐": bool(n(f"/ch/{ch}/eq/on")), "종류": self._txt(f"/ch/{ch}/eq/mdl") or "", "밴드": []}
         if eq["종류"] == "STD":
-            for key, label in self.EQ_BANDS:
+            for key, label in self.CH_EQ_BANDS:
                 g, f, q = n(f"/ch/{ch}/eq/{key}g"), n(f"/ch/{ch}/eq/{key}f"), n(f"/ch/{ch}/eq/{key}q")
                 if g is None:
                     continue
@@ -930,13 +965,17 @@ class WingTools:
         cur = self._num_opt(addr)
         if kind == "b":
             target = 1 if (value in (True, 1, "1", "on", "true", "켜기") or (isinstance(value, (int, float)) and value >= 0.5)) else 0
-            if param == "phantom" and not confirmed and cur is not None and int(cur) != target:
-                raise NeedConfirm("+48V 팬텀 전원을 바꾸면 스피커에서 '펑' 소리가 날 수 있습니다. 먼저 이 채널을 뮤트하는 것이 안전합니다.")
+            if param == "phantom" and not confirmed and (cur is None or int(cur) != target):
+                # 현재 상태를 읽지 못한 경우(cur is None)에도 확인을 요구한다 — 모르면 위험한 쪽으로 보고 막는다
+                raise NeedConfirm("+48V 팬텀 전원을 바꾸면 스피커에서 '펑' 소리가 날 수 있습니다. 먼저 이 채널을 뮤트하는 것이 안전합니다."
+                                  + (" (지금 팬텀 상태를 읽지 못했습니다.)" if cur is None else ""))
             new = number_of(self.w.set(addr, target))
             return {"설정": param, "주소": addr, "이전": cur, "현재": new}
-        target = max(lo, min(hi, float(value)))
-        if max_raise is not None and cur is not None and target - cur > max_raise and not confirmed:
+        target = safety.clamp(self._fin(value, param), lo, hi)
+        if max_raise is not None and not confirmed and (cur is None or target - cur > max_raise):
             what = {"gain": "입력 게인", "trim": "TRIM", "dyn_gain": "컴프 보충 게인"}.get(param, "EQ 부스트")
+            if cur is None:      # 현재 값을 모르면 큰 변경일 수 있으므로 확인을 요구(읽기 실패 시 열려 버리던 것을 닫음)
+                raise NeedConfirm(f"{what}의 현재 값을 읽지 못했습니다. 확인 후 다시 보내 주세요.")
             raise NeedConfirm(f"{what}을(를) 한 번에 {max_raise:g} dB 넘게 올립니다 ({cur:.1f} → {target:.1f} dB). 하울링·찢어짐 위험이 있습니다.")
         new = number_of(self.w.set(addr, target))
         return {"설정": param, "주소": addr, "이전": None if cur is None else round(cur, 2), "현재": None if new is None else round(new, 2)}
@@ -945,14 +984,13 @@ class WingTools:
         """이펙트 랙 16칸: 종류, 섞는 양, 어느 채널·버스에 인서트되어 있는지."""
         fx = {i: {"슬롯": i, "종류": self._txt(f"/fx/{i}/mdl") or "", "섞는양_%": self._num_opt(f"/fx/{i}/fxmix"), "사용처": []}
               for i in range(1, 17)}
-        old_timeout = self.w.timeout
-        self.w.timeout = 0.25        # 없는 항목에서 오래 기다리지 않도록
+        old_timeout = self.w.set_quick(0.25)        # 없는 항목에서 오래 기다리지 않도록 (이 스레드에서만)
         try:
             spots = [(kind, i, slot) for kind in ("ch", "aux", "bus", "main", "mtx")
                      for i in range(1, self.LIMITS[kind] + 1) for slot in ("preins", "postins")]
             found = [(k, i, s, self._txt(f"/{k}/{i}/{s}/ins")) for k, i, s in spots]
         finally:
-            self.w.timeout = old_timeout
+            self.w.restore_quick(old_timeout)
         for kind, i, slot, ins in found:
             if ins and ins.startswith("FX") and ins[2:].isdigit() and int(ins[2:]) in fx:
                 fx[int(ins[2:])]["사용처"].append({"대상": f"{KIND_KO[kind]} {i}", "이름": self._name(kind, i),
@@ -1023,7 +1061,7 @@ class WingTools:
             raise ToolError(f"이 이펙트({self._txt(f'/fx/{s}/mdl')})에는 '{param}' 설정이 없습니다. 가능: {', '.join(names)}")
         addr = f"/fx/{s}/{param}"
         before = text_of(self.w.get(addr))
-        after = text_of(self.w.set(addr, float(value)))
+        after = text_of(self.w.set(addr, self._raw(value, param)))
         return {"슬롯": s, "설정": param, "설명": self.FX_LABELS.get(param, param), "이전": before, "현재": after}
 
     def set_effect_mix(self, slot, mix_percent):
@@ -1033,7 +1071,7 @@ class WingTools:
         cur = self._num_opt(f"/fx/{s}/fxmix")
         if cur is None:
             raise ToolError("이 이펙트는 섞는 양을 원격으로 바꿀 수 없습니다.")
-        new = number_of(self.w.set(f"/fx/{s}/fxmix", max(0.0, min(100.0, float(mix_percent)))))
+        new = number_of(self.w.set(f"/fx/{s}/fxmix", safety.clamp(self._fin(mix_percent, "섞는 양"), 0.0, 100.0)))
         return {"슬롯": s, "종류": self._txt(f"/fx/{s}/mdl"), "이전_%": cur, "현재_%": new}
 
     # -------------------------------------------------- 라우팅 (입력 단자 → 채널, 버스·메인 → 출력 단자)
@@ -1065,8 +1103,7 @@ class WingTools:
         cache = getattr(self, "_out_cache", None)
         if cache and _t.time() - cache[0] < max_age:
             return cache[1]
-        old = self.w.timeout
-        self.w.timeout = 0.25
+        old = self.w.set_quick(0.25)
         rows = []
         try:
             for grp, count, _label in self.OUT_GROUPS:
@@ -1080,7 +1117,7 @@ class WingTools:
                     if si and si.strip().isdigit():
                         rows.append((grp, n, sg, int(si)))
         finally:
-            self.w.timeout = old
+            self.w.restore_quick(old)
         by_source, other = {}, {}
         for grp, n, sg, si in rows:
             if sg in self.STEREO_SRC:
@@ -1111,8 +1148,7 @@ class WingTools:
         c = getattr(self, "_in_cat", None)
         if c and _t.time() - c[0] < 30:
             return c[1]
-        old = self.w.timeout
-        self.w.timeout = 0.25
+        old = self.w.set_quick(0.25)
         out = []
         try:
             for grp, count in self.IN_GROUPS:
@@ -1126,7 +1162,7 @@ class WingTools:
                             names[n] = nm
                 out.append({"grp": grp, "label": self.GRP_KO.get(grp, grp), "count": count, "names": names})
         finally:
-            self.w.timeout = old
+            self.w.restore_quick(old)
         self._in_cat = (_t.time(), out)
         return out
 
@@ -1171,12 +1207,14 @@ class WingTools:
             return {"채널": name, "결과": f"이미 {after} 입니다."}
         if not confirmed:
             raise NeedConfirm(f"{name} 채널의 입력을 {before} → {after} (으)로 바꿉니다. 이 채널 소리가 바로 바뀌거나 끊길 수 있습니다.")
+        # 쓰기 전에 되돌리기 정보부터 남기고, 실패(시간 초과 포함)하면 원래대로 돌린다
+        self.last_route_undo = {"text": f"{name} 입력 {after} → {before}", "items": [(gaddr, iaddr, prev[0], prev[1])]}
         try:
             self._write_route(gaddr, iaddr, grp, num)
-        except ToolError:
-            self._write_route(gaddr, iaddr, prev[0], prev[1])      # 원래대로
+        except (ToolError, TimeoutError):
+            if self._rollback_routes(self.last_route_undo["items"]):
+                self.last_route_undo = None
             raise
-        self.last_route_undo = {"text": f"{name} 입력 {after} → {before}", "items": [(gaddr, iaddr, prev[0], prev[1])]}
         self._in_cat = None
         return {"채널": name, "이전": before, "현재": after, "되돌리기": "가능"}
 
@@ -1211,18 +1249,30 @@ class WingTools:
             return {"결과": "이미 그렇게 연결되어 있습니다.", "내용": lines}
         if not confirmed:
             raise NeedConfirm("출력 연결을 바꿉니다:\n" + "\n".join(lines) + "\n이 단자에 연결된 스피커·모니터 소리가 바로 바뀝니다.")
-        done = []
+        # 쓰기 '전에' 되돌리기 정보를 남긴다. 도중에 실패(시간 초과 포함)하면 지금 쓰던 단자까지 포함해 전부 원래대로 돌리고,
+        # 돌리지 못했으면 되돌리기 정보를 그대로 남겨 화면의 되돌리기 버튼이 쓸 수 있게 한다.
+        self.last_route_undo = {"text": "출력 연결 되돌리기", "items": [(g, i, pg, pn) for g, i, pg, pn, _, _ in items]}
         try:
             for gaddr, iaddr, pg, pn, tg, tn in items:
                 self._write_route(gaddr, iaddr, tg, tn)
-                done.append((gaddr, iaddr, pg, pn))
-        except ToolError:
-            for gaddr, iaddr, pg, pn in done:
-                self._write_route(gaddr, iaddr, pg, pn)
+        except (ToolError, TimeoutError):
+            if self._rollback_routes(self.last_route_undo["items"]):
+                self.last_route_undo = None
             raise
-        self.last_route_undo = {"text": "출력 연결 되돌리기", "items": [(g, i, pg, pn) for g, i, pg, pn, _, _ in items]}
         self._out_cache = None
         return {"바뀐_것": lines, "되돌리기": "가능"}
+
+    def _rollback_routes(self, items):
+        """items 의 이전 값으로 전부 되돌린다. 하나라도 못 돌리면 False(남은 건 되돌리기 정보로 다시 시도 가능)."""
+        ok = True
+        for gaddr, iaddr, pg, pn in items:
+            try:
+                self._write_route(gaddr, iaddr, pg or "OFF", pn)
+            except (ToolError, TimeoutError):
+                ok = False
+        self._out_cache = None
+        self._in_cat = None
+        return ok
 
     def undo_routing(self):
         u = getattr(self, "last_route_undo", None)
@@ -1241,8 +1291,7 @@ class WingTools:
         count = self._out_count(g)
         if count is None:
             raise ToolError("알 수 없는 출력 그룹")
-        old = self.w.timeout
-        self.w.timeout = 0.25
+        old = self.w.set_quick(0.25)
         try:
             rows = []
             for n in range(1, count + 1):
@@ -1252,7 +1301,7 @@ class WingTools:
                 pn = (self._txt(f"/io/out/{g}/{n}/in") or "1").strip()
                 rows.append({"n": n, "now": self._route_label(pg, pn), "off": pg == "OFF"})
         finally:
-            self.w.timeout = old
+            self.w.restore_quick(old)
         return {"grp": g, "label": self.GRP_KO.get(g, g), "outputs": rows}
 
     def get_routing(self):
@@ -1347,6 +1396,10 @@ class WingTools:
     def diff_state(self, values, tol=0.15):
         """저장된 값과 지금 콘솔 값의 차이 목록 (레벨은 tol dB 이내면 같은 것으로 봄)."""
         names, out = {}, []
+        try:
+            values = safety.clean_scene_values(values, self.LIMITS)     # 허용 밖 주소·NaN·범위 밖은 여기서 막힘
+        except ValueError as e:
+            raise ToolError(f"예배 순서 값이 올바르지 않습니다: {e}")
         for addr, target in values.items():
             cur = self._num(addr)
             if cur is None:
@@ -1359,31 +1412,46 @@ class WingTools:
                             "text": f"{who} {what}: {self._fmt(addr, cur)} → {self._fmt(addr, target)}"})
         return out
 
-    def apply_state(self, values, fade_ms=1000):
-        """값 적용. 뮤트·켜짐을 먼저 바꾸고, 레벨은 fade_ms 동안 부드럽게 움직입니다. 되돌리기용 이전 값을 돌려줍니다."""
+    def apply_state(self, values, fade_ms=1000, record=None):
+        """값 적용. 되돌리기용 이전 값을 돌려줍니다.
+        순서: 1) 꺼지는 것(뮤트 켜기·센드 끄기) 2) 내려가는 레벨 3) 켜지는 것(뮤트 풀기·센드 켜기) 4) 올라가는 레벨.
+        → 옛 값이 큰 채널은 소리가 나기 전에 먼저 낮아진다(뮤트를 풀 때 +10 dB 가 잠깐 나가던 것 방지).
+        record(undo) 는 첫 쓰기 '전에' 불린다 — 도중에 시간 초과가 나도 되돌리기 값이 남는다."""
         import time as _t
-        changes = self.diff_state(values)
-        undo = {c["addr"]: c["from"] for c in changes}
-        switches = [c for c in changes if c["addr"].endswith("/mute") or c["addr"].endswith("/on")]
-        levels = [c for c in changes if c not in switches]
-        # 1) 꺼지는 것(뮤트 켜기, 센드 끄기)을 먼저 → 2) 켜지는 것
-        for c in sorted(switches, key=lambda c: 0 if (c["addr"].endswith("/mute") and c["to"]) or (c["addr"].endswith("/on") and not c["to"]) else 1):
-            self.w.set(c["addr"], int(c["to"]))
-        # 3) 레벨을 부드럽게
-        steps = max(1, int(fade_ms) // 50) if fade_ms else 1
-        def start(c):
-            return max(float(c["from"]), -60.0)
-        for i in range(1, steps + 1):
-            for c in levels:
-                to = float(c["to"])
-                end = max(to, -60.0)
-                v = start(c) + (end - start(c)) * i / steps
-                self.w.send(c["addr"], float(to if (i == steps) else v))
-            if steps > 1:
-                _t.sleep(fade_ms / 1000 / steps)
-        for c in levels:     # 마지막 값 확실히
-            self.w.set(c["addr"], float(c["to"]))
-        return changes, undo
+        with safety.WRITE_LOCK():
+            changes = self.diff_state(values)
+            undo = {c["addr"]: c["from"] for c in changes}
+            if record is not None and changes:
+                record(undo)
+            is_sw = lambda c: c["addr"].endswith("/mute") or c["addr"].endswith("/on")
+            switches = [c for c in changes if is_sw(c)]
+            levels = [c for c in changes if not is_sw(c)]
+            offs = [c for c in switches if (c["addr"].endswith("/mute") and c["to"]) or (c["addr"].endswith("/on") and not c["to"])]
+            ons = [c for c in switches if c not in offs]
+            down = [c for c in levels if float(c["to"]) < float(c["from"])]
+            up = [c for c in levels if c not in down]
+
+            def fade(group):
+                steps = max(1, int(fade_ms) // 50) if fade_ms else 1
+                def start(c):
+                    return max(float(c["from"]), -60.0)
+                for i in range(1, steps + 1):
+                    for c in group:
+                        to = float(c["to"])
+                        end = max(to, -60.0)
+                        v = start(c) + (end - start(c)) * i / steps
+                        self.w.send(c["addr"], float(to if (i == steps) else v))
+                    if steps > 1:
+                        _t.sleep(fade_ms / 1000 / steps)
+                for c in group:     # 마지막 값 확실히
+                    self.w.set(c["addr"], float(c["to"]))
+            for c in offs:
+                self.w.set(c["addr"], int(c["to"]))
+            fade(down)
+            for c in ons:
+                self.w.set(c["addr"], int(c["to"]))
+            fade(up)
+            return changes, undo
 
     # AI 도구: 예배 순서
     def list_scenes(self):
@@ -1622,9 +1690,11 @@ class WingTools:
         if preview_only:
             d = self.diff_state(s["values"])
             return {"순서": s["name"], "바뀔_항목": [c["text"] for c in d][:40], "바뀔_항목_수": len(d)}
-        changes, undo = self.apply_state(s["values"])
-        STORE.active_id = s["id"]
-        STORE.last_undo = {"scene": s["name"], "values": undo, "at": __import__("time").strftime("%H:%M:%S")}
+        with safety.WRITE_LOCK():
+            def record(undo):      # 쓰기 전에 되돌리기 값부터 남긴다(도중에 실패해도 되돌릴 수 있게)
+                STORE.last_undo = {"scene": s["name"], "values": undo, "at": __import__("time").strftime("%H:%M:%S")}
+            changes, undo = self.apply_state(s["values"], record=record)
+            STORE.active_id = s["id"]
         return {"적용됨": s["name"], "바뀐_항목": [c["text"] for c in changes][:40], "바뀐_항목_수": len(changes),
                 "되돌리기": "화면의 되돌리기 버튼으로 이전 상태로 돌아갈 수 있습니다."}
 
@@ -1697,7 +1767,7 @@ class WingTools:
         if param not in names:
             raise ToolError(f"이 컴프에는 '{param}' 값이 없습니다. 고를 수 있는 것: {', '.join(sorted(names))}")
         cur = self._num_opt(f"/ch/{ch}/dyn/{param}")
-        new = number_of(self.w.set(f"/ch/{ch}/dyn/{param}", float(value)))
+        new = number_of(self.w.set(f"/ch/{ch}/dyn/{param}", self._raw(value, param)))
         return {"채널": ch, "설정": param, "이전": cur, "현재": new}
 
     def comp_preset(self, channel, preset, preview_only=False):
@@ -1846,8 +1916,8 @@ class WingTools:
                 "q": number_of(self.w.get(f"/main/1/eq/{b}q")), "type": self._get_band_type(b)}
 
     def apply_feedback_notch(self, freq_hz, cut_db=6, confirmed=False):
-        f = max(20.0, min(20000.0, float(freq_hz)))
-        cut = max(1.0, min(12.0, abs(float(cut_db))))
+        f = safety.clamp(self._fin(freq_hz, "주파수"), 20.0, 20000.0)
+        cut = safety.clamp(abs(self._fin(cut_db, "깎는 양")), 1.0, 12.0)
         if not confirmed:
             raise ToolError(f"메인 EQ 의 빈 밴드에 {f:.0f} Hz 를 {cut:.0f} dB 깎는 좁은 노치를 겁니다. 메인 소리가 바뀌니 "
                             "사용자에게 확인받은 뒤 confirmed=true 로 다시 호출하세요.")
@@ -1937,3 +2007,6 @@ class WingTools:
             return str(e), True
         except (TypeError, ValueError) as e:
             return f"잘못된 입력: {e}", True
+
+
+safety.serialize_methods(WingTools, WRITE_METHODS)

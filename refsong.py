@@ -81,7 +81,8 @@ class Listener:
         import sys
         import tempfile
         import numpy as np
-        out = os.path.join(tempfile.gettempdir(), f"consolemate_listen_{os.getpid()}.npy")
+        tmpdir = tempfile.mkdtemp(prefix="consolemate_listen_")        # 소유자만 접근하는 비공개 폴더 — 예측 가능한 /tmp 파일 이름을 쓰지 않음
+        out = os.path.join(tmpdir, "listen.npy")
         try:
             p = subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__), "--capture", str(seconds), out],
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
@@ -116,10 +117,8 @@ class Listener:
         except Exception as e:
             self.job = {"state": "error", "error": f"PC 소리를 받지 못했어요: {e}"}
         finally:
-            try:
-                os.remove(out)            # 들은 소리는 남기지 않음
-            except OSError:
-                pass
+            import shutil
+            shutil.rmtree(tmpdir, ignore_errors=True)            # 들은 소리는 남기지 않음
 
 
 def _capture_main(seconds, out):
