@@ -51,6 +51,7 @@ SYSTEM_PROMPT = """당신은 교회 예배 음향을 돕는 'AI 콘솔메이트'
   "1번 톤을 2번에도 똑같이"는 tone_preset(from_channel=1). 악기 채널도 voice_eq_tweak 의 다듬기·되돌리기를 쓸 수 있습니다.
 - 컴프(크기를 고르게)는 comp_preset(용도별 시작값) → comp_tweak("들쭉날쭉/답답/출렁…")으로. 76LA 같은 빈티지 모델은 set_dyn_raw.
 - '예배 순서' 버튼(찬양, 설교 등)은 list_scenes / save_scene / recall_scene 으로 다룹니다. 인도자·악기 편성이 바뀐 날 '기준과 뭐가 다른지' 물으면 compare_scene 으로 비교만 해서 큰 차이부터 알려 주고, 기준에 없던 새 채널은 새 기준으로 저장하길 권하세요(되돌리기는 사용자 확인 후 recall_scene). 화면 위쪽 '예배 순서' 줄에서 사람이 직접 누를 수도 있습니다.
+- 태블릿·휴대폰으로 이 화면을 열고 싶다고 하면: 방송실 PC에서 앱을 켜 둔 채 ⚙ 설정 → 📱 태블릿에서 '태블릿 접속 허용'을 켜고, 거기 표시된 주소를 같은 와이파이의 태블릿 브라우저에 입력하라고 안내하세요(화면 위쪽 '📱 태블릿 연결' 버튼으로도 열림). 안 열리면 같은 와이파이인지·PC 방화벽 허용을 확인. 손님용 와이파이에서는 끄라고 당부하세요.
   전환은 사용자가 분명히 요청할 때만 하고, 무엇이 바뀌는지 궁금해하면 preview_only 로 먼저 보여 주세요.
 - 메인 출력(main 2~4, 예: CENTER, YOUTUBE 방송)에 보내는 양은 get_main_mix 로 현재 값을 확인한 뒤 set_main_send 로, MAIN(main 1, 예배당) 크기는 채널 페이더(set_fader)로 조절합니다.
   새로 넣을 때는 -10 dB 정도로 켜고, "조금"은 2~3 dB, "많이"는 5~6 dB 정도로 조절하세요.
@@ -104,7 +105,7 @@ def build_system(cfg):
     """기본 안내 + 이 교회의 정보(이름·메모). 메모는 교회마다 다른 내용(버스 용도, 예배 순서 등)."""
     name = (cfg.get("church_name") or "").strip()
     notes = (cfg.get("church_notes") or "").strip()
-    mid = cfg.get("knowledge") or manuals.BUILTIN_ID
+    mid = cfg.get("knowledge") or manuals.default_id(cfg.get("console_family"))
     info = manuals.find(mid) or manuals.BUILTIN
     body = manuals.text_of(info["id"])
     extra = f'\n\n<console_manual title="{info["title"]}">\n{body}\n</console_manual>' if body else ""
@@ -433,6 +434,20 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
     page = (HERE / "index.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
+        def _tablet_info(self):
+            ips = []
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+                    sk.connect(("192.0.2.1", 9))      # 실제로 보내지 않음 — 쓰는 랜카드 주소만 알아냄
+                    ips.append(sk.getsockname()[0])
+            except OSError:
+                pass
+            urls = [f"http://{i}:{self.server.server_address[1]}" for i in ips if not i.startswith("127.")]
+            on = bool(state["cfg"].get("allow_other_devices"))
+            import qr
+            return {"enabled": on, "isLocal": self._is_local(), "urls": urls,
+                    "qr": [qr.svg(u) for u in urls] if on and self._is_local() else []}
+
         def log_message(self, *a):
             pass
 
@@ -531,7 +546,17 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
             except TimeoutError as e:
                 self._json({"error": str(e)}, 504)
 
+        def _gate(self):
+            """같은 와이파이의 다른 기기(태블릿)는 '태블릿 접속'을 켠 경우에만 들어올 수 있음."""
+            if self._is_local() or state["cfg"].get("allow_other_devices"):
+                return True
+            self._send(403, "태블릿 접속이 꺼져 있습니다. 방송실 PC의 설정 > 태블릿에서 켜세요.".encode("utf-8"),
+                       "text/plain; charset=utf-8")
+            return False
+
         def do_GET(self):
+            if not self._gate():
+                return
             if self.path == "/":
                 self._send(200, page, "text/html; charset=utf-8")
             elif self.path == "/api/status":
@@ -561,6 +586,8 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                             "notes": cfg.get("church_notes", ""), "wingIp": cfg.get("wing_ip", ""),
                             "connectedIp": assistant.tools.w.host if assistant.tools else "", "hasKey": bool(state["key"]),
                             "canEdit": self._is_local()})
+            elif self.path == "/api/tablet":
+                self._json(self._tablet_info())
             elif self.path == "/api/discover":
                 found = sorted(discover(timeout=1.5), key=lambda f: f["ip"].startswith("127."))
                 self._json({"consoles": [dict(f, practice=f["ip"].startswith("127.")) for f in found]})
@@ -603,7 +630,7 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                         model = consoles.model_label(info) if info else assistant.tools.model_label
                     except OSError:
                         pass
-                self._json({"items": manuals.list_all(), "active": cfg.get("knowledge") or manuals.BUILTIN_ID,
+                self._json({"items": manuals.list_all(), "active": cfg.get("knowledge") or manuals.default_id(cfg.get("console_family")),
                             "job": manuals.BUILDER.status(), "consoleModel": model, "hasKey": bool(state["key"]),
                             "canEdit": self._is_local()})
             elif self.path == "/api/voiceeq":
@@ -739,7 +766,18 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 return self._json({"error": f"처리하지 못했습니다: {msg}"}, 502)
 
         def do_POST(self):
+            if not self._gate():
+                return
             length = int(self.headers.get("Content-Length") or 0)
+            if self.path == "/api/tablet":
+                if not self._is_local():
+                    return self._json({"error": "이 설정은 방송실 PC에서만 바꿀 수 있습니다."}, 403)
+                try:
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                except ValueError:
+                    return self._json({"error": "요청을 읽지 못했습니다."}, 400)
+                state["cfg"] = update_config(allow_other_devices=bool(body.get("enabled")))
+                return self._json(self._tablet_info())
             if self.path == "/api/manuals/upload":
                 if length > manuals.MAX_FILE:
                     return self._json({"error": "파일이 너무 큽니다(80 MB 초과)."}, 413)
@@ -1094,7 +1132,7 @@ def main():
 
     assistant = Assistant(ai_client, wing)
     assistant.system_text = build_system(cfg)
-    host = "0.0.0.0" if cfg.get("allow_other_devices") else "127.0.0.1"
+    host = "0.0.0.0"      # 접속 허용 여부는 요청마다 확인(_gate) — 설정을 켜고 끄면 바로 적용
     health = Health(assistant, cfg, status, bool(key))
     state = {"key": key, "cfg": cfg}
     health.state = state

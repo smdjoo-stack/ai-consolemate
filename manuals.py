@@ -22,6 +22,17 @@ HERE = Path(__file__).parent
 BUILTIN_ID = "builtin-wing"
 BUILTIN = {"id": BUILTIN_ID, "title": "Behringer WING 공식 설명서 요약 (기본 내장, 2025년 9월판)",
            "model": "WING / WING Compact / WING Rack", "builtin": True}
+BUILTIN_X32_ID = "builtin-x32"
+BUILTIN_X32 = {"id": BUILTIN_X32_ID, "title": "Behringer X32 / Midas M32 참고 자료 (기본 내장, 비공식 OSC 문서 + 일반 지식)",
+               "model": "X32 / M32", "builtin": True}
+BUILTIN_FILES = {BUILTIN_ID: "wing_knowledge.md", BUILTIN_X32_ID: "x32_knowledge.md"}
+
+
+def default_id(family):
+    """연결된 콘솔에 맞는 기본 내장 자료."""
+    return BUILTIN_X32_ID if family == "x32" else BUILTIN_ID
+
+
 MAX_FILE = 80 * 1024 * 1024          # 80 MB
 MAX_PDF_DIRECT = 22 * 1024 * 1024    # 글자가 없는 스캔본을 Claude에게 그대로 보낼 때 (요청 32 MB 한도)
 USD_KRW = 1400
@@ -40,7 +51,7 @@ def list_all():
         items = json.loads(_index_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         items = []
-    return [BUILTIN] + [i for i in items if (folder() / f"{i['id']}.md").exists()]
+    return [BUILTIN, BUILTIN_X32] + [i for i in items if (folder() / f"{i['id']}.md").exists()]
 
 
 def _save_index(items):
@@ -57,8 +68,8 @@ def find(mid):
 
 def text_of(mid):
     """AI에게 줄 참고 자료 본문."""
-    if not mid or mid == BUILTIN_ID:
-        p = HERE / "wing_knowledge.md"
+    if not mid or mid in BUILTIN_FILES:
+        p = HERE / BUILTIN_FILES.get(mid or BUILTIN_ID)
     else:
         p = folder() / f"{mid}.md"
     try:
@@ -68,7 +79,7 @@ def text_of(mid):
 
 
 def delete(mid):
-    if mid == BUILTIN_ID:
+    if mid in BUILTIN_FILES:
         raise ValueError("기본 내장 자료는 지울 수 없습니다.")
     items = [i for i in list_all() if i["id"] != mid]
     _save_index(items)

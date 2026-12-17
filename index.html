@@ -92,6 +92,17 @@
 
   /* ---------- 큰 틀 ---------- */
   .app { flex:1; min-height:0; display:grid; grid-template-columns: minmax(0, 1.55fr) minmax(340px, 1fr); gap:18px; padding: 0 22px 22px; }
+  /* 태블릿·터치 화면: 손가락으로 누르기 쉽게 크게 */
+  .qrbox { display:flex; align-items:center; gap:14px; margin-top:10px; } .qrbox svg { width:170px; height:170px; border-radius:10px; flex:none; }
+  .tbsteps { padding-left:20px; line-height:1.7; } .tbsteps li { margin-bottom:8px; }
+  @media (pointer: coarse) {
+    button, .tabs button, select { min-height: 44px; }
+    .crow input[type=range], .prow input[type=range] { height: 10px; }
+    .crow input[type=range]::-webkit-slider-thumb { width: 30px; height: 30px; }
+    .prow input[type=range]::-webkit-slider-thumb { width: 28px; height: 28px; }
+    .crow input[type=range], .prow input[type=range] { touch-action: pan-y; padding: 12px 0; background-clip: content-box; }
+    input[type=checkbox] { width: 22px; height: 22px; }
+  }
   @media (max-width: 900px) { .app { grid-template-columns: 1fr; } .chat { height: 80vh; } body { height:auto; } }
   .panel { background: var(--card); border:1px solid var(--line); border-radius:22px; padding:18px 20px; min-height:0;
            display:flex; flex-direction:column; box-shadow: var(--shadow); backdrop-filter: blur(16px); }
@@ -442,7 +453,7 @@
   .excats { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0 8px; }
   .excats button { font-size:12.5px; padding:4px 11px; border-radius:99px; background:transparent; }
   .excats button.on { background: var(--accent, #5b8cff); color:#fff; border-color: transparent; }
-  .toolrow { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin: 0 0 10px; padding: 0 2px; }
+  .toolrow { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin: 0 0 10px; padding: 0 40px; }
   .toolrow button { font-size:13px; padding:6px 12px; border-radius:99px; }
   .sc-tag { display:inline-block; margin-left:6px; padding:0 7px; border-radius:99px; font-size:11px; background: var(--raise2); border:1px solid var(--line); color: var(--muted); }
   .stp-grp { margin: 10px 0 4px; font-weight:600; font-size:13px; }
@@ -508,6 +519,7 @@
   <button id="btnSetup" class="ghost" title="처음이면 여기부터: 채널 이름과 DCA를 한 번에 정리">🧭 첫 설정</button>
   <button id="btnSuggest" class="ghost" title="지금 편성과 가장 닮은 예배 순서를 찾아요">🎯 편성 추천</button>
   <button id="btnSound" class="ghost" title="채널을 하나씩 돌며 게인(입력 레벨)을 맞춰요">🎤 사운드체크</button>
+  <button id="btnTablet" class="ghost" title="태블릿·휴대폰으로 이 화면을 열어 조작하는 방법">📱 태블릿 연결</button>
 </section>
 <dialog id="dlg"></dialog>
 <div id="toast" role="status" aria-live="polite"></div>
@@ -1353,6 +1365,7 @@ const EXAMPLES = [
   ['📖 배우기', [
     ['게인이랑 페이더가 뭐가 달라요?', ''],
     ['컴프레서는 언제 쓰는 거예요?', ''],
+    ['태블릿으로 이 화면을 조작하려면 어떻게 해요?', '📱 태블릿 연결 버튼에 안내가 있어요'],
     ['EQ로 목소리를 또렷하게 하려면 어떻게 해요?', ''],
     ['리버브는 어느 정도가 적당해요?', '이펙트 섞는 양 조절도 도와줘요'],
     ['콘솔 전원 켜고 끄는 순서가 왜 중요해요?', '']]],
@@ -2283,7 +2296,7 @@ async function openSettings(tab = 'church') {
     return openDialog(`<header><h3>설정</h3></header><div class="body"><div class="hintbox">설정은 이 프로그램이 켜진 컴퓨터(방송실 PC)에서만 바꿀 수 있어요.</div></div>
       <footer><button value="cancel">닫기</button></footer>`);
   }
-  const tabs = [['church', '⛪ 교회 정보'], ['console', '🎚 콘솔 연결'], ['manual', '📖 설명서'], ['key', '🔑 API 키'], ['backup', '💾 백업·옮기기']];
+  const tabs = [['church', '⛪ 교회 정보'], ['console', '🎚 콘솔 연결'], ['manual', '📖 설명서'], ['key', '🔑 API 키'], ['tablet', '📱 태블릿'], ['backup', '💾 백업·옮기기']];
   openDialog(`
     <header><h3>설정</h3><div class="tabs stabs" style="margin-top:10px">${tabs.map(([k, l]) => `<button type="button" data-st="${k}" class="${k === tab ? 'sel' : ''}">${l}</button>`).join('')}</div></header>
     <div class="body">
@@ -2302,6 +2315,27 @@ async function openSettings(tab = 'church') {
       </section>
       <section data-sec="manual" ${tab === 'manual' ? '' : 'hidden'}><div id="mnBox" class="muted">불러오는 중…</div></section>
       <section data-sec="key" ${tab === 'key' ? '' : 'hidden'}>${keySection(s)}</section>
+      <section data-sec="tablet" ${tab === 'tablet' ? '' : 'hidden'}>
+        <p>같은 와이파이의 <b>태블릿·휴대폰</b>에서 이 화면을 열어 페이더·뮤트·AI 질문을 쓸 수 있어요. 콘솔 가까이에서 들고 다니며 조작할 때 편해요.</p>
+        <ol class="tbsteps">
+          <li><b>이 PC를 켜 두세요.</b> 이 프로그램이 켜져 있고 PC가 잠자기 상태가 아니어야 해요. AI 질문도 이 PC의 AI 연결로 처리돼요.</li>
+          <li><b>아래 "태블릿 접속 허용"을 체크하세요.</b> <label style="display:inline-flex;gap:8px;align-items:center;margin-left:6px"><input type="checkbox" id="tbOn"> 태블릿 접속 허용</label></li>
+          <li><b>태블릿을 PC와 같은 와이파이에 연결하세요.</b> 손님용·게스트 와이파이는 서로 막혀 있는 경우가 많아요.</li>
+          <li><b>태블릿 카메라로 아래 QR을 비추거나, 브라우저(Safari·Chrome) 주소창에 주소를 입력하세요.</b>
+            <div id="tbInfo" class="muted" style="margin-top:6px">확인 중…</div></li>
+          <li>열리면 <b>공유 → 홈 화면에 추가</b>로 앱처럼 꺼내 쓸 수 있어요. 다 쓰면 이 체크를 해제하세요.</li>
+        </ol>
+        <details class="hintbox"><summary><b>안 열릴 때</b></summary>
+          <ul>
+            <li>PC와 태블릿이 <b>같은 공유기·같은 와이파이 이름</b>인지 확인하세요 (PC가 유선이어도 같은 공유기여야 해요).</li>
+            <li>PC 방화벽이 물으면 <b>허용</b>하세요. (Mac: 시스템 설정 → 네트워크 → 방화벽 / Windows: "액세스 허용")</li>
+            <li>주소의 숫자는 공유기가 바꿀 수 있어요. 안 열리면 이 화면에서 주소를 다시 확인하세요.</li>
+            <li>"태블릿 접속이 꺼져 있습니다"가 보이면 위 체크가 해제된 거예요.</li>
+            <li>태블릿에서는 설정(API 키·설명서·콘솔 연결)은 열리지 않아요. PC에서만 바꿔요.</li>
+          </ul>
+        </details>
+        <div class="hintbox" style="margin-top:10px">⚠ 켜 두면 같은 와이파이의 누구나 이 주소로 콘솔을 조작할 수 있어요. <b>교회 직원·음향팀만 쓰는 와이파이</b>에서만 켜고, 손님용 와이파이에서는 끄세요.</div>
+      </section>
       <section data-sec="backup" ${tab === 'backup' ? '' : 'hidden'}>
         <p><b>내보내기</b> — 교회 이름·메모, 예배 순서 버튼, 스피커 이름표를 파일 하나로 저장해요. (API 키는 안전을 위해 빠져요)</p>
         <p><a class="btnlink" href="/api/backup" download>💾 설정 파일 내려받기</a></p>
@@ -2323,6 +2357,15 @@ async function openSettings(tab = 'church') {
         m.style.color = 'var(--ok)'; m.textContent = '저장했어요. AI가 이제 이 메모를 참고해요.'; setBrand(d.querySelector('#chName').value.trim()); }
       catch (e) { m.style.color = 'var(--err)'; m.textContent = e.message; }
     };
+    (async () => {
+      const cb = d.querySelector('#tbOn'), box = d.querySelector('#tbInfo');
+      const show = t => { cb.checked = t.enabled;
+        box.innerHTML = !t.enabled ? '지금은 꺼져 있어요. 2번의 체크를 켜면 주소가 여기에 나와요.' :
+          t.urls.length ? `태블릿 브라우저(Safari·Chrome)에서 이 주소를 여세요:<br>${t.urls.map(u => `<b style="font-size:22px;user-select:all">${esc(u)}</b>`).join('<br>')}<div class="qrbox">${(t.qr || []).join('')}<span class="muted">또는 태블릿 카메라로 이 QR을 비추세요</span></div>` :
+          '켜졌지만 이 PC의 와이파이 주소를 찾지 못했어요. 와이파이 연결을 확인해 주세요.'; };
+      try { show(await (await fetch('/api/tablet')).json()); } catch (e) { box.textContent = '확인하지 못했어요.'; }
+      cb.onchange = async () => { try { show(await post('/api/tablet', { enabled: cb.checked })); } catch (e) { toast(e.message, true); cb.checked = !cb.checked; } };
+    })();
     bindConsolePicker(d);
     d.querySelector('#cpSave').onclick = async () => {
       const m = d.querySelector('#cpMsg');
@@ -2780,6 +2823,7 @@ async function openSoundcheck() {
   });
 }
 $('btnSound').onclick = openSoundcheck;
+$('btnTablet').onclick = () => openSettings('tablet');
 
 async function openCompare(id, tol = 1) {
   const s = scenes.scenes.find(x => x.id === id); if (!s) return;
