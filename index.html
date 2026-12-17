@@ -1831,7 +1831,7 @@ async function loadEffects(force = false) {
     range.addEventListener('change', () => { interacting = false; setTimeout(() => loadEffects(true), 900); });
   });
 }
-setInterval(() => { if (!document.hidden) loadEffects(); }, 10000);
+setInterval(() => { if (!document.hidden && !$("dlg").open) loadEffects(); }, 10000);
 setTimeout(() => loadEffects(true), 1500);
 loadSpeakers().then(() => { if (lastData) drawFlow(lastData); });   // 처음 켤 때 흐름도 이펙트 표시용
 
@@ -2779,15 +2779,17 @@ async function openSoundcheck() {
     <footer><button type="button" id="scPrev">← 이전</button><button type="button" id="scSum">결과 보기</button><span class="grow-sp"></span><button value="cancel">닫기</button><button type="button" id="scNext">다음 →</button></footer>`, d => {
     d.addEventListener('close', stop, { once: true });
     const bar = d.querySelector('#scBar'), liveEl = d.querySelector('#scLive'), go = d.querySelector('#scGo');
+    let busy = false;      // 이전 요청이 안 끝났으면 새로 보내지 않음 (요청이 쌓여 멈추는 것 방지)
     timer = setInterval(async () => {
-      let m; try { m = await (await fetch('/api/meters', { cache: 'no-store' })).json(); } catch (e) { return; }
+      if (busy) return; busy = true;
+      let m; try { m = await (await fetch('/api/meters', { cache: 'no-store' })).json(); } catch (e) { busy = false; return; } finally { busy = false; }
       if (!m.channels) { liveEl.textContent = m.error || '미터를 읽지 못했어요'; return; }
       const c = chans[idx]; const x = m.channels.find(y => y.ch === c.ch); if (!x) return;
       live = x.db; bar.style.width = Math.max(0, Math.min(100, (live + 100) / 1.1)) + '%';
       bar.style.background = live > -3 ? '#f87171' : live > -6 ? '#fbbf24' : '#34d399';
       if (measuring) { peak = Math.max(peak, live); const left = Math.max(0, (until - Date.now()) / 1000);
         liveEl.textContent = `재는 중… ${left.toFixed(1)}초 · 지금 ${live.toFixed(1)} dB · 최대 ${peak.toFixed(1)} dB`;
-        if (left <= 0) finish(); }
+        if (left <= 0) { measuring = false; finish(); } }
       else liveEl.textContent = `지금 ${live.toFixed(1)} dB`;
     }, 150);
     async function finish() {

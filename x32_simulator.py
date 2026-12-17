@@ -193,7 +193,9 @@ def main():
                 elif not isinstance(v, str):
                     v = float(v)
                 s.sendto(encode(a, [v]), addr)
-        # 모르는 주소는 실제 X32처럼 대답하지 않음
+        elif a.startswith("/fx/") and "/par/" in a and not args:
+            s.sendto(encode(a, [0.5]), addr)      # 실제 콘솔은 이펙트 설정 칸에 모두 대답함
+        # 그 밖의 모르는 주소는 대답하지 않음
 
 
 if __name__ == "__main__":

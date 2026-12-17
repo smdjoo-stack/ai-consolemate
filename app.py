@@ -465,15 +465,27 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
             self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
         # ---------- 예배 순서(씬) ----------
+        def _scene_diff(self, s):
+            """지금 콘솔과 다른 값의 개수. 콘솔에 수백 번 물어보므로 12초 동안 기억해 두고, 동시에 한 번만 계산."""
+            c = state.setdefault("diffc", {})
+            hit = c.get(s["id"])
+            if hit and time.time() - hit[0] < 12:
+                return hit[1]
+            with state.setdefault("diff_lock", threading.Lock()):
+                hit = c.get(s["id"])
+                if hit and time.time() - hit[0] < 12:
+                    return hit[1]
+                try:
+                    diff = len(assistant.tools.diff_state(s.get("values", {})))
+                except TimeoutError:
+                    diff = None
+                c[s["id"]] = (time.time(), diff)
+                return diff
+
         def _scenes_list(self):
             out = []
             for s in STORE.scenes:
-                diff = None
-                if assistant.tools is not None:
-                    try:
-                        diff = len(assistant.tools.diff_state(s.get("values", {})))
-                    except TimeoutError:
-                        diff = None
+                diff = self._scene_diff(s) if assistant.tools is not None else None
                 out.append({"id": s["id"], "name": s["name"], "color": s.get("color"), "scope": s.get("scope", {}),
                             "count": len(s.get("values", {})), "diff": diff, "updated": s.get("updated"), "lineup": s.get("lineup", "")})
             undo = STORE.last_undo
@@ -481,6 +493,7 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                         "undo": {"scene": undo["scene"], "at": undo["at"], "count": len(undo["values"])} if undo else None})
 
         def _scenes_post(self, action, data):
+            state.get("diffc", {}).clear()      # 저장·적용 등으로 바뀌었으니 기억해 둔 비교 결과 버림
             t = assistant.tools
             if t is None and action in ("save", "preview", "compare", "apply", "undo", "suggest"):
                 return self._json({"error": "WING 콘솔에 연결되어 있지 않습니다."}, 503)

@@ -101,10 +101,14 @@ class X32Tools(WingTools):
 
     def _fx_params(self, s, kind):
         out = []
+        misses = 0
         for p in x32_fx.params_of(kind):
             try:
                 x = self.w._raw_num(f"/fx/{s}/par/{p['n']:02d}")
             except TimeoutError:
+                misses += 1
+                if misses >= 2:         # 이 슬롯은 대답이 없음 — 나머지를 하나씩 기다리지 않고 포기
+                    break
                 continue
             if x is None:
                 continue
