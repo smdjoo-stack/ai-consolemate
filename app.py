@@ -32,7 +32,7 @@ HERE = Path(__file__).parent
 MODEL = "claude-opus-5-5"
 
 SYSTEM_PROMPT = """당신은 교회 예배 음향을 돕는 'AI 콘솔메이트'입니다. 자신을 소개할 때 이 이름을 쓰세요.
-사용자는 음향 전문가가 아닌 봉사자일 수 있습니다. Behringer WING 디지털 콘솔을 도구로 직접 조작할 수 있습니다.
+사용자는 음향 전문가가 아닌 봉사자일 수 있습니다. Behringer WING 또는 X32/Midas M32 디지털 콘솔을 도구로 직접 조작할 수 있습니다.
 
 작업 원칙:
 - 한국어로, 쉬운 말로 짧게 답하세요. 전문 용어는 처음 나올 때 한 줄로 풀어 주세요.
@@ -44,26 +44,39 @@ SYSTEM_PROMPT = """당신은 교회 예배 음향을 돕는 'AI 콘솔메이트'
   이펙트 랙은 list_effects / set_effect_mix. 입력·출력 단자 연결(ROUTING)은 get_routing 으로 확인하고, set_channel_input / set_output_routing 으로 바꿉니다.
   라우팅 변경은 예배 소리가 통째로 끊길 수 있으니: 먼저 confirmed 없이 호출해 바뀔 내용을 사용자에게 그대로 보여 주고,
   사용자가 분명히 동의했을 때만 confirmed=true 로 다시 호출하세요. 잘못되면 undo_routing 으로 되돌립니다. 예배 중이면 한 번 더 주의를 주세요. 소리를 다듬을 때는 작게(EQ 2~3 dB) 바꾸고 결과를 들어 보라고 하세요.
-  +48V는 반드시 사용자 확인 후, 그 채널을 먼저 뮤트하도록 권하세요.
+  +48V는 반드시 사용자 확인 후, 그 채널을 먼저 뮤트하고 페이더도 내린 상태에서 바꾸도록 권하세요.
 - 마이크 목소리 톤을 잡아 달라는 요청(예: "목사님 핀마이크 60대 남성에 맞춰 줘")은 voice_eq_preset 으로 시작점을 잡고,
   "먹먹해요/안 들려요/쏘아요/얇아요" 같은 느낌은 voice_eq_tweak 으로 한 번에 하나씩 다듬으세요. 성별·나이·마이크 종류를 모르면 물어보세요.
 - 악기 톤(킥·베이스·어쿠스틱 기타·피아노 등)은 tone_preset 으로 시작점을 잡고, "이 톤 저장해 줘"는 tone_save,
   "1번 톤을 2번에도 똑같이"는 tone_preset(from_channel=1). 악기 채널도 voice_eq_tweak 의 다듬기·되돌리기를 쓸 수 있습니다.
 - 컴프(크기를 고르게)는 comp_preset(용도별 시작값) → comp_tweak("들쭉날쭉/답답/출렁…")으로. 76LA 같은 빈티지 모델은 set_dyn_raw.
-- '예배 순서' 버튼(찬양, 설교 등)은 list_scenes / save_scene / recall_scene 으로 다룹니다. 화면 위쪽 '예배 순서' 줄에서 사람이 직접 누를 수도 있습니다.
+- '예배 순서' 버튼(찬양, 설교 등)은 list_scenes / save_scene / recall_scene 으로 다룹니다. 인도자·악기 편성이 바뀐 날 '기준과 뭐가 다른지' 물으면 compare_scene 으로 비교만 해서 큰 차이부터 알려 주고, 기준에 없던 새 채널은 새 기준으로 저장하길 권하세요(되돌리기는 사용자 확인 후 recall_scene). 화면 위쪽 '예배 순서' 줄에서 사람이 직접 누를 수도 있습니다.
   전환은 사용자가 분명히 요청할 때만 하고, 무엇이 바뀌는지 궁금해하면 preview_only 로 먼저 보여 주세요.
 - 메인 출력(main 2~4, 예: CENTER, YOUTUBE 방송)에 보내는 양은 get_main_mix 로 현재 값을 확인한 뒤 set_main_send 로, MAIN(main 1, 예배당) 크기는 채널 페이더(set_fader)로 조절합니다.
   새로 넣을 때는 -10 dB 정도로 켜고, "조금"은 2~3 dB, "많이"는 5~6 dB 정도로 조절하세요.
 - 예배 중일 수 있으니 변화는 작게, 단계적으로 하세요. 메인 뮤트나 큰 폭(10 dB 이상) 증가는 사용자 확인 후에만 하세요.
 - 바꾼 뒤에는 무엇을 얼마나 바꿨는지(이전 → 이후) 한두 줄로 알려 주세요.
+- 게인과 페이더는 역할이 다릅니다. 소리가 찌그러지거나 get_meters 의 클립_위험(피크가 -3 dB 보다 큼)에 걸린 채널은
+  페이더가 아니라 입력 게인을 먼저 내리세요. 입력 단계에서 이미 찌그러진 소리는 페이더를 내려도 되돌아오지 않습니다.
+  반대로 게인을 너무 낮게 잡고 페이더만 올리면 잡음이 같이 올라옵니다. 피크가 0 dB 에 닿지 않게 여유(대략 -12 ~ -6 dB 를 시작점으로)를 두고,
+  그 뒤에 페이더로 크기를 맞추게 안내하세요.
+- 무대 위 사람이 "내 소리가 안 들려요/더 줘요"라고 하면 그 사람의 모니터(버스) 센드(set_send)로만 올리세요.
+  채널 페이더나 메인을 올리면 객석 소리가 바뀝니다(X32/M32 는 채널 페이더가 곧 메인 LR 크기입니다). 드럼 전체·찬양팀 전체처럼
+  여러 채널을 한꺼번에 줄이거나 올릴 때는 DCA/그룹을 쓰면 서로의 비율이 유지됩니다.
+- 하울링은 전체 볼륨만 낮추면 임시로만 해결됩니다. 먼저 detect_feedback 으로 어느 주파수인지 찾아 사용자 확인 후 그 대역만 좁게 줄이고(apply_feedback_notch),
+  원인도 함께 안내하세요: 마이크가 스피커 쪽을 향하는지, 모니터 스피커가 마이크가 가장 덜 받는 방향인지, 마이크와 스피커 거리·위치.
+- 소리 크기가 궁금하거나 "소리가 안 들어와요"라는 문의에는 get_meters 로 어느 채널에 신호가 있는지 먼저 확인하세요(이름이 있는데 조용한 채널을 알려 줍니다).
+  주파수별 크기(RTA)는 get_rta 입니다.
+- 스피커가 켜진 채 믹서 전원을 끄거나 케이블을 뽑으면 '퍽' 하는 큰 소리가 납니다. 이것은 도구로 막을 수 없으니 체크리스트로 안내하세요:
+  켤 때는 소스 장비 → 믹서 → 프로세서 → 앰프·파워드 스피커 순서, 끌 때는 그 반대 순서입니다.
 - 소리를 직접 들을 수는 없습니다. 하울링, 소리 안 남 같은 문제는 원인 후보를 확인 순서대로 안내하고,
   콘솔로 확인·조치할 수 있는 부분은 도구로 확인해 주세요. 케이블·전원·무선마이크 배터리처럼 사람이 확인해야 하는 것은 체크리스트로 알려 주세요.
-- 할 수 없는 일(씬 불러오기, 출력 패치 변경, EQ 세부 조정 등 도구에 없는 기능)은 솔직히 말하고 콘솔에서 하는 방법을 안내하세요.
+- 할 수 없는 일은 솔직히 말하고 콘솔에서 하는 방법을 안내하세요. 예: 콘솔 안의 Scene 저장과 Scene Safe, 콘솔 Scene 불러오기(X32/M32 만 가능), X32/M32 의 이펙트·출력 단자 바꾸기, 도구에 없는 EQ 세부 조정.
 - 콘솔 응답이 없다는 오류가 나면 네트워크와 콘솔 설정(SETUP → Remote, OSC 허용, Remote Lock 꺼짐)을 확인하도록 안내하세요.
 - 콘솔에서 사람이 직접 하는 방법을 안내할 때는 아래 <console_manual> 참고 자료(공식 사용 설명서 요약)를 우선 따르세요.
   설명서 내용이면 "(설명서 p.숫자)"를 짧게 붙이고, 참고 자료에 "설명서에서 확인 못 함"으로 적힌 내용은 콘솔 화면에서 확인하라고 덧붙이세요.
 - 참고 자료가 다른 기종(예: X32, M32)의 설명서이면, 사람이 콘솔에서 하는 방법은 그 자료를 따르고,
-  도구로 하는 직접 조작은 WING 계열에서만 된다는 점을 기억하세요."""
+  도구로 하는 직접 조작은 연결된 콘솔 종류에 따라 다릅니다(<console> 안내가 있으면 그것을 따르세요)."""
 
 
 # ---------------------------------------------------------------- 설정
@@ -169,7 +182,6 @@ def connect_wing(cfg):
         print(f"찾음: {found[0]}")
         return consoles.open_console(ip, found[0].get("family")), ip
     return consoles.open_console(ip, cfg.get("console_family") or None), ip
-
 
 # ---------------------------------------------------------------- AI 대화
 class Assistant:
@@ -448,28 +460,33 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                     except TimeoutError:
                         diff = None
                 out.append({"id": s["id"], "name": s["name"], "color": s.get("color"), "scope": s.get("scope", {}),
-                            "count": len(s.get("values", {})), "diff": diff, "updated": s.get("updated")})
+                            "count": len(s.get("values", {})), "diff": diff, "updated": s.get("updated"), "lineup": s.get("lineup", "")})
             undo = STORE.last_undo
             self._json({"scenes": out, "active": STORE.active_id, "scopeLabels": SCOPE_LABELS, "scopeDefault": SCOPE_DEFAULT,
                         "undo": {"scene": undo["scene"], "at": undo["at"], "count": len(undo["values"])} if undo else None})
 
         def _scenes_post(self, action, data):
             t = assistant.tools
-            if t is None and action in ("save", "preview", "apply", "undo"):
+            if t is None and action in ("save", "preview", "compare", "apply", "undo", "suggest"):
                 return self._json({"error": "WING 콘솔에 연결되어 있지 않습니다."}, 503)
             try:
                 if action == "save":
                     scope = {k: bool((data.get("scope") or SCOPE_DEFAULT).get(k)) for k in SCOPE_DEFAULT}
                     if not any(scope.values()):
                         raise ValueError("담을 항목을 하나 이상 고르세요.")
-                    s = STORE.upsert(data.get("name", ""), t.capture_state(scope), scope, data.get("id"))
+                    s = STORE.upsert(data.get("name", ""), t.capture_state(scope), scope, data.get("id"), lineup=data.get("lineup"))
                     return self._json({"ok": True, "id": s["id"], "count": len(s["values"])})
+                if action == "suggest":
+                    return self._json(t.suggest_scene())
                 s = STORE.find(data.get("id")) if action not in ("undo",) else None
-                if action in ("preview", "apply", "delete", "rename", "move") and s is None:
+                if action in ("preview", "compare", "apply", "delete", "rename", "move", "lineup") and s is None:
                     raise KeyError("없는 예배 순서입니다.")
                 if action == "preview":
                     d = t.diff_state(s["values"])
                     return self._json({"name": s["name"], "changes": [c["text"] for c in d]})
+                if action == "compare":
+                    r = t.compare_scene(s["id"], float(data.get("tol", 1.0)))
+                    return self._json(r)
                 if action == "apply":
                     fade = 1000 if data.get("smooth", True) else 0
                     changes, undo = t.apply_state(s["values"], fade)
@@ -490,13 +507,29 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                     STORE.rename(s["id"], data.get("name", ""))
                 elif action == "move":
                     STORE.move(s["id"], int(data.get("delta", 0)))
+                elif action == "lineup":
+                    STORE.set_lineup(s["id"], data.get("lineup", ""))
                 else:
                     return self._json({"error": "알 수 없는 요청"}, 404)
                 return self._json({"ok": True})
-            except (ValueError, KeyError) as e:
+            except (ValueError, KeyError, ToolError) as e:
                 return self._json({"error": str(e).strip("'\"")}, 400)
             except TimeoutError as e:
                 return self._json({"error": str(e)}, 504)
+
+        # ---------- 첫 설정 · 사운드체크 ----------
+        def _tools_call(self, fn):
+            t = assistant.tools
+            if t is None:
+                return self._json({"error": "콘솔에 연결되어 있지 않습니다."}, 503)
+            try:
+                self._json(fn(t))
+            except (ToolError, ValueError, KeyError, TypeError) as e:
+                self._json({"error": str(e).strip("'\"")}, 400)
+            except NeedConfirm as e:
+                self._json({"error": str(e), "needConfirm": True}, 409)
+            except TimeoutError as e:
+                self._json({"error": str(e)}, 504)
 
         def do_GET(self):
             if self.path == "/":
@@ -505,8 +538,23 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 self._json(status)
             elif self.path == "/api/health":
                 self._json(health.check())
+            elif self.path in ("/api/meters", "/api/rta"):
+                t = assistant.tools
+                if t is None:
+                    return self._json({"error": "콘솔에 연결되어 있지 않습니다."}, 503)
+                try:
+                    self._json(t.meter_data() if self.path == "/api/meters" else t.rta_data())
+                except ToolError as e:
+                    self._json({"error": str(e)}, 400)
+                except TimeoutError as e:
+                    self._json({"error": str(e)}, 504)
             elif self.path == "/api/scenes":
                 self._scenes_list()
+            elif self.path == "/api/setup/catalog":
+                import church_setup
+                self._json(church_setup.catalog())
+            elif self.path == "/api/soundcheck/list":
+                self._tools_call(lambda t: {"channels": [{"ch": c, "name": t._name("ch", c), "gain": t._gain_now(c)} for c in t._used_channels()]})
             elif self.path == "/api/setup":
                 cfg = state["cfg"]
                 self._json({"setupDone": bool(cfg.get("setup_done")), "churchName": cfg.get("church_name", ""),
@@ -973,6 +1021,33 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                     self._json({"error": str(e)}, 400)
                 except TimeoutError as e:
                     self._json({"error": str(e)}, 504)
+            elif self.path in ("/api/feedback/detect", "/api/feedback/apply", "/api/feedback/undo"):
+                t = assistant.tools
+                if t is None:
+                    return self._json({"error": "콘솔에 연결되어 있지 않습니다."}, 503)
+                try:
+                    act = self.path.rsplit("/", 1)[-1]
+                    if act == "detect":
+                        r = t.detect_feedback()
+                    elif act == "apply":
+                        r = t.apply_feedback_notch(data.get("freq_hz"), data.get("cut_db", 6), confirmed=bool(data.get("confirmed")))
+                    else:
+                        r = t.undo_feedback_notch()
+                    self._json({"ok": True, "result": r})
+                except (ToolError, ValueError, KeyError, TypeError) as e:
+                    self._json({"error": str(e)}, 400)
+                except TimeoutError as e:
+                    self._json({"error": str(e)}, 504)
+            elif self.path == "/api/setup/plan":
+                self._tools_call(lambda t: t.plan_setup(data.get("items") or [], bool(data.get("overwrite"))))
+            elif self.path == "/api/setup/apply":
+                self._tools_call(lambda t: t.apply_setup(data.get("items") or [], bool(data.get("overwrite")), True))
+            elif self.path == "/api/setup/undo":
+                self._tools_call(lambda t: t.undo_setup())
+            elif self.path == "/api/soundcheck/judge":
+                self._tools_call(lambda t: t.soundcheck_judge(int(data["channel"]), float(data["peak"])))
+            elif self.path == "/api/soundcheck/gain":
+                self._tools_call(lambda t: t.set_channel_param(int(data["channel"]), "gain", float(data["value"]), True))
             elif self.path.startswith("/api/scenes/"):
                 self._scenes_post(self.path.rsplit("/", 1)[-1], data)
             elif self.path == "/api/reset":

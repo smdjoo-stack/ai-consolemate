@@ -1,6 +1,7 @@
 """AI 가 사용할 수 있는 WING 조작 도구들 (정의 + 실행)."""
 
 import json
+import time
 
 from wing_osc import WingClient, number_of, text_of
 
@@ -220,13 +221,14 @@ TOOLS = [
     },
     {
         "name": "list_effects",
-        "description": "이펙트 랙(EFFECTS 화면) 16칸의 종류, 섞는 양(%), 어느 채널·버스에 인서트되어 있는지 봅니다.",
+        "description": "이펙트 랙(EFFECTS 화면)의 종류, 섞는 양(%), 어느 채널·버스에 인서트되어 있는지 봅니다(WING 16칸, X32/M32 8칸).",
         "input_schema": {"type": "object", "properties": {}},
     },
     {
         "name": "set_effect_param",
         "description": "이펙트 슬롯(1~16)의 세부 설정 하나를 바꿉니다. 예: 리버브 잔향 길이 dcy=2.0(초), 디에서 hi=25, 리미터 sqz=15. "
-                       "설정 이름과 지금 값은 list_effects 결과의 '설정' 목록에서 확인하세요(이펙트 종류마다 다름). 조금씩 바꾸세요.",
+                       "설정 이름과 지금 값은 list_effects 결과의 '설정' 목록에서 확인하세요(이펙트 종류마다 다름). 조금씩 바꾸세요. "
+                       "X32/M32 는 슬롯 1~8, param 은 설정 번호(예: '2') 또는 영문 이름('Decay'), value 는 실제 단위 값(문서 범위 안).",
         "input_schema": {
             "type": "object",
             "properties": {"slot": {"type": "integer", "minimum": 1, "maximum": 16}, "param": {"type": "string"}, "value": {"type": "number"}},
@@ -258,9 +260,47 @@ TOOLS = [
                 "include_monitor_sends": {"type": "boolean"},
                 "include_main_sends": {"type": "boolean", "description": "CENTER·YOUTUBE 등 메인 출력 센드 포함"},
                 "include_bus_masters": {"type": "boolean", "description": "모니터(버스) 전체 볼륨·뮤트 포함"},
+                "lineup": {"type": "string", "description": "편성 이름표(선택): 풀밴드, 어쿠스틱, 특송, 설교 등"},
             },
             "required": ["name"],
         },
+    },
+    {
+        "name": "set_channel_name",
+        "description": "입력 채널의 이름을 바꿉니다(예: 7번 → '일렉1'). X32/M32 는 12자까지. 이전 이름을 알려 주니 틀리면 다시 바꾸면 됩니다.",
+        "input_schema": {"type": "object", "properties": {"channel": {"type": "integer", "minimum": 1, "maximum": 40}, "name": {"type": "string"}}, "required": ["channel", "name"]},
+    },
+    {
+        "name": "plan_setup",
+        "description": "교회 표준 채널 배치(첫 설정)를 미리 보여 줍니다(콘솔은 바꾸지 않음). items 는 쓰는 악기·마이크 키: kick,snare,hihat,tom,oh,bass,egtr1,egtr2,agtr,keyl,keyr,pianol,pianor,leader,sing1,sing2,sing3,sing4,pastor,mc,hand1,hand2,medial,mediar. "
+                       "번호는 고정(킥=1 … 영상R=24)이라 안 쓰는 칸은 비워 둡니다. 이미 다른 이름이 있는 채널은 overwrite=true 일 때만 덮어씁니다.",
+        "input_schema": {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "string"}}, "overwrite": {"type": "boolean"}}, "required": ["items"]},
+    },
+    {
+        "name": "apply_setup",
+        "description": "plan_setup 대로 채널 이름을 붙이고(X32/M32 는 밴드·보컬·말씀·영상 DCA 도 배정) 적용합니다. 채널 이름이 한꺼번에 바뀌므로 사용자에게 계획을 보여 주고 확인받은 뒤 confirmed=true. undo_setup 으로 되돌립니다. 게인·페이더·소리는 건드리지 않습니다.",
+        "input_schema": {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "string"}}, "overwrite": {"type": "boolean"}, "confirmed": {"type": "boolean"}}, "required": ["items"]},
+    },
+    {
+        "name": "undo_setup",
+        "description": "직전 apply_setup 으로 바뀐 채널 이름과 DCA 배정을 되돌립니다.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "suggest_scene",
+        "description": "지금 콘솔(켜져 있는 채널)과 가장 닮은 저장된 '예배 순서'를 찾아 순위로 알려 줍니다(콘솔은 바꾸지 않음). 인도자·악기 편성이 바뀐 날 어떤 순서에서 시작할지 고를 때 사용.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "soundcheck_judge",
+        "description": "사운드체크에서 잰 채널의 최대 입력 레벨(peak, dBFS)을 보고 게인이 적정인지 판단하고 조정량을 제안합니다(콘솔은 바꾸지 않음). 말하거나 연주하는 동안의 최댓값을 넣으세요. 적정은 -14~-6 dB 입니다.",
+        "input_schema": {"type": "object", "properties": {"channel": {"type": "integer", "minimum": 1, "maximum": 40}, "peak_db": {"type": "number"}}, "required": ["channel", "peak_db"]},
+    },
+    {
+        "name": "compare_scene",
+        "description": "저장된 '예배 순서'(기준)와 지금 콘솔 상태를 비교해 달라진 곳을 큰 차이부터 알려 줍니다(콘솔은 바꾸지 않음). 인도자·악기 편성이 바뀐 날 '기준과 뭐가 다른지' 물을 때 사용. "
+                       "기준에 없던 새 채널, 안 쓰게 된 채널도 알려 줍니다. tolerance_db 이내 차이는 무시(기본 1).",
+        "input_schema": {"type": "object", "properties": {"name": {"type": "string"}, "tolerance_db": {"type": "number"}}, "required": ["name"]},
     },
     {
         "name": "recall_scene",
@@ -354,6 +394,120 @@ TOOLS = [
             },
             "required": ["channel", "on"],
         },
+    },
+    {
+        "name": "get_dca_assignments",
+        "description": "(X32/M32 전용) DCA 1~8 에 어떤 입력 채널이 묶여 있는지 봅니다. DCA 이름·페이더·뮤트는 list_strips(kind=dca) 와 set_fader/set_mute 로 다루세요.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "set_dca_assign",
+        "description": "(X32/M32 전용) 입력 채널을 DCA 에 넣거나 뺍니다. 다른 DCA 배정은 그대로 둡니다.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "integer", "minimum": 1, "maximum": 32},
+                "dca": {"type": "integer", "minimum": 1, "maximum": 8},
+                "member": {"type": "boolean", "description": "true = DCA 에 넣기, false = 빼기"},
+            },
+            "required": ["channel", "dca", "member"],
+        },
+    },
+    {
+        "name": "list_console_scenes",
+        "description": "(X32/M32 전용) 콘솔 안에 저장된 Scene(0~99) 중 이름이 있는 것을 봅니다. 이 프로그램의 '예배 순서' 버튼(list_scenes)과는 별개입니다.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "recall_console_scene",
+        "description": "(X32/M32 전용) 콘솔 안에 저장된 Scene 을 불러옵니다. 페이더·뮤트·이펙트 등 콘솔 상태 전체가 바뀔 수 있으므로 "
+                       "사용자에게 어떤 Scene 인지 확인받은 뒤 confirmed=true 로 호출하세요. 콘솔의 Scene Safe 로 보호된 항목은 바뀌지 않습니다.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"index": {"type": "integer", "minimum": 0, "maximum": 99}, "confirmed": {"type": "boolean"}},
+            "required": ["index"],
+        },
+    },
+    {
+        "name": "get_meters",
+        "description": "지금 소리 크기(미터)를 봅니다. 소리가 나는 입력 채널, 버스, 메인의 레벨(dBFS, 0 이 최대)과 "
+                       "0 에 가까워 찌그러질 위험(클립)이 있는 곳을 알려 줍니다. '소리가 안 들어와요', '어느 마이크가 너무 커요'에 쓰세요.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_rta",
+        "description": "RTA(주파수별 소리 크기)를 봅니다. 어느 대역이 튀는지 보고 하울링 주파수를 짐작할 때 씁니다. "
+                       "콘솔에서 RTA 입력으로 고른 신호가 대상입니다.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "detect_feedback",
+        "description": "하울링(삐-소리)이 나는 주파수를 찾습니다. 약 1.5초 동안 RTA 를 여러 번 읽어 한 대역이 계속 솟아 있는지 봅니다. "
+                       "콘솔에서 RTA 입력을 '메인 LR' 로 골라 둔 상태여야 정확합니다. 소리가 한창 날 때 부르세요. 찾기만 하고 아무것도 바꾸지 않습니다.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "apply_feedback_notch",
+        "description": "하울링 주파수를 메인 LR 의 비어 있는 EQ 밴드로 좁게 깎습니다(노치). 메인 소리가 바뀌므로 반드시 "
+                       "사용자에게 주파수와 깎는 양을 알리고 확인받은 뒤 confirmed=true 로 호출하세요. 3~9 dB 정도만 깎고, 계속 나면 한 번 더 깎습니다.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "freq_hz": {"type": "number", "minimum": 20, "maximum": 20000},
+                "cut_db": {"type": "number", "minimum": 1, "maximum": 12, "description": "깎는 양(dB), 기본 6"},
+                "confirmed": {"type": "boolean"},
+            },
+            "required": ["freq_hz"],
+        },
+    },
+    {
+        "name": "undo_feedback_notch",
+        "description": "방금 apply_feedback_notch 로 건 노치를 원래대로 되돌립니다.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_output_patch",
+        "description": "(X32/M32 전용) 출력 단자가 무엇을 내보내고 있는지 봅니다. group: main(XLR OUT 1~16), aux(AUX OUT 1~6), p16(P16 1~16), aes(AES/EBU 1~2), rec(USB 녹음 1~2). 생략하면 전부.",
+        "input_schema": {"type": "object", "properties": {"group": {"type": "string", "enum": ["main", "aux", "p16", "aes", "rec"]}}},
+    },
+    {
+        "name": "set_output_patch",
+        "description": "(X32/M32 전용) 출력 단자가 내보낼 신호를 바꿉니다. source 예: 'MAIN L', 'MAIN R', 'M/C', 'BUS 5', 'MATRIX 2', 'CH 7'(채널 직접 출력), 'AUX 3', 'FX 2L', 'MONITOR L', 'TALKBACK', 'OFF'. "
+                       "잘못 바꾸면 PA·모니터 소리가 끊기거나 엉뚱한 곳으로 나가므로 사용자 확인 후 confirmed=true 로 호출하세요. 직전 상태는 undo_routing 으로 되돌립니다. position 은 선택(예: POST, PRE).",
+        "input_schema": {"type": "object", "properties": {"group": {"type": "string", "enum": ["main", "aux", "p16", "aes", "rec"]},
+                                                          "number": {"type": "integer", "minimum": 1, "maximum": 16}, "source": {"type": "string"},
+                                                          "position": {"type": "string"}, "confirmed": {"type": "boolean"}},
+                         "required": ["group", "number", "source"]},
+    },
+    {
+        "name": "save_console_scene",
+        "description": "(X32/M32 전용) 지금 콘솔 상태를 콘솔 안의 Scene 칸(1~99)에 저장합니다. 이미 있는 Scene 에 저장하면 덮어쓰므로 사용자 확인 후 confirmed=true. Scene 0 은 공장 기준이라 저장하지 않습니다.",
+        "input_schema": {"type": "object", "properties": {"index": {"type": "integer", "minimum": 1, "maximum": 99}, "name": {"type": "string"}, "note": {"type": "string"}, "confirmed": {"type": "boolean"}}, "required": ["index", "name"]},
+    },
+    {
+        "name": "get_scene_safes",
+        "description": "(X32/M32 전용) 콘솔 Scene 의 Scene Safes(불러올 때 바뀌지 않게 보호하는 묶음)를 봅니다. 묶음: talkback, effects, buses, channels, config, preamp, outpatch, routing.",
+        "input_schema": {"type": "object", "properties": {"index": {"type": "integer", "minimum": 1, "maximum": 99}}, "required": ["index"]},
+    },
+    {
+        "name": "set_scene_safes",
+        "description": "(X32/M32 전용) 콘솔 Scene 의 Scene Safes 를 정합니다. groups 에 넣은 묶음만 보호(=Scene 을 불러와도 그 부분은 안 바뀜)되고 나머지는 해제됩니다. "
+                       "예: 예배 중 믹스는 그대로 두고 이펙트만 바꾸려면 channels, buses 를 넣습니다. 소리에는 바로 영향이 없고 이후 Scene 호출에 영향을 줍니다.",
+        "input_schema": {"type": "object", "properties": {"index": {"type": "integer", "minimum": 1, "maximum": 99},
+                                                          "groups": {"type": "array", "items": {"type": "string", "enum": ["talkback", "effects", "buses", "channels", "config", "preamp", "outpatch", "routing"]}}},
+                         "required": ["index", "groups"]},
+    },
+    {
+        "name": "set_effect_type",
+        "description": "(X32/M32 전용) 이펙트 슬롯(1~8)의 종류를 바꿉니다(예: HALL, PLAT, DLY, GEQ). 슬롯의 설정이 모두 그 종류의 기본값으로 바뀌어 "
+                       "지금 소리가 크게 달라질 수 있으니, 사용자에게 확인을 받은 뒤 confirmed=true 로 호출하세요. 슬롯 1~4 는 리버브·딜레이·모듈레이션 등 전체, 5~8 은 EQ·컴프 등 인서트용 일부만 가능합니다.",
+        "input_schema": {"type": "object", "properties": {"slot": {"type": "integer", "minimum": 1, "maximum": 8}, "type": {"type": "string"}, "confirmed": {"type": "boolean"}}, "required": ["slot", "type"]},
+    },
+    {
+        "name": "sends_on_fader",
+        "description": "(X32/M32 전용) 콘솔의 'Sends on Fader' 모드를 켜거나 끄고, 지금 상태를 봅니다. 켜면 콘솔 채널 페이더가 선택한 버스로 가는 센드 크기를 조절합니다. "
+                       "소리는 바뀌지 않지만 콘솔 페이더의 역할이 바뀌므로, 켠 사람에게 끄는 것도 알려 주세요. 어느 버스를 볼지는 콘솔에서 고릅니다. on 을 생략하면 상태만 봅니다.",
+        "input_schema": {"type": "object", "properties": {"on": {"type": "boolean"}}},
     },
 ]
 
@@ -1190,14 +1344,14 @@ class WingTools:
             return "켜짐" if v else "꺼짐"
         return "-∞" if v <= -143.9 else f"{v:+.1f} dB".replace("+0.0", "0.0")
 
-    def diff_state(self, values):
-        """저장된 값과 지금 콘솔 값의 차이 목록."""
+    def diff_state(self, values, tol=0.15):
+        """저장된 값과 지금 콘솔 값의 차이 목록 (레벨은 tol dB 이내면 같은 것으로 봄)."""
         names, out = {}, []
         for addr, target in values.items():
             cur = self._num(addr)
             if cur is None:
                 continue
-            same = (int(cur) == int(target)) if (addr.endswith("/mute") or addr.endswith("/on")) else abs(float(cur) - float(target)) < 0.15 \
+            same = (int(cur) == int(target)) if (addr.endswith("/mute") or addr.endswith("/on")) else abs(float(cur) - float(target)) < tol \
                 or (float(cur) <= -143.9 and float(target) <= -143.9)
             if not same:
                 who, what = self._label(addr, names)
@@ -1241,11 +1395,223 @@ class WingTools:
                         "항목_수": len(s.get("values", {})), "지금과_다른_항목_수": len(d)})
         return {"예배_순서": out, "마지막_적용": next((s["name"] for s in STORE.scenes if s["id"] == STORE.active_id), None)}
 
-    def save_scene(self, name, include_monitor_sends=False, include_main_sends=False, include_bus_masters=False):
+    def compare_scene(self, name, tolerance_db=1.0):
+        """기준 예배 순서와 지금 콘솔을 비교(읽기만 함). 큰 차이부터, 채널 편성이 달라진 것도 알려 줌."""
+        from scenes import STORE
+        sc = STORE.find(name)
+        if not sc:
+            raise ToolError(f"'{name}' 예배 순서가 없습니다. list_scenes 로 이름을 확인하세요.")
+        tol = max(0.15, float(tolerance_db))
+        vals = sc.get("values", {})
+        diffs = self.diff_state(vals, tol)
+        names = {}
+        rows = []
+        for c in diffs:
+            sw = c["addr"].endswith("/mute") or c["addr"].endswith("/on")
+            delta = None if sw else round(float(c["from"]) - float(c["to"]), 1)
+            if c["from"] is not None and not sw and (float(c["from"]) <= -143.9 or float(c["to"]) <= -143.9):
+                delta = None
+            big = sw or delta is None or abs(delta) >= 3
+            now_s, base_s = self._fmt(c["addr"], c["from"]), self._fmt(c["addr"], c["to"])
+            note = f"{c['who']} {c['what']}: 지금 {now_s} / 기준 {base_s}" + ("" if delta is None else f" (지금이 {abs(delta):.1f} dB {'큼' if delta > 0 else '작음'})")
+            rows.append({"대상": c["who"], "항목": c["what"], "지금": now_s, "기준": base_s,
+                         "차이_dB": delta, "중요도": "큼" if big else "작음", "설명": note})
+        rows.sort(key=lambda r: (r["중요도"] != "큼", -(abs(r["차이_dB"]) if r["차이_dB"] is not None else 99)))
+        # 채널 편성: 기준에 있던 채널 vs 지금 쓰는 채널
+        base_ch = sorted({int(a.split("/")[2]) for a in vals if a.startswith("/ch/")})
+        now_ch = self._used_channels()
+        added = [{"채널": ch, "이름": self._name("ch", ch)} for ch in now_ch if base_ch and ch not in base_ch]
+        gone = [{"채널": ch, "이름": self._name("ch", ch) or "(이름 없음)"} for ch in base_ch if ch not in now_ch]
+        big = [r for r in rows if r["중요도"] == "큼"]
+        if not rows and not added and not gone:
+            summary = f"‘{sc['name']}’ 기준과 거의 같습니다(±{tol:g}dB 이내)."
+        else:
+            summary = (f"‘{sc['name']}’ 기준과 다른 곳 {len(rows)}곳(큰 차이 {len(big)}곳)"
+                       + (f", 새로 쓰는 채널 {len(added)}개" if added else "") + (f", 안 쓰게 된 채널 {len(gone)}개" if gone else "") + ".")
+        return {"기준": sc["name"], "요약": summary, "허용오차_dB": tol,
+                "새로_쓰는_채널(기준에 없음)": added, "안_쓰게_된_채널": gone,
+                "다른_항목": rows[:60], "다른_항목_수": len(rows),
+                "안내": "비교만 했고 콘솔은 바꾸지 않았습니다. 기준대로 되돌리려면 사용자 확인 후 recall_scene 을 쓰세요. "
+                        "기준에 없던 채널의 설정은 이 비교로 알 수 없으니, 새 편성이면 기준에 '다른 이름으로' 새로 저장하라고 권하세요."}
+
+    # -------------------------------------------------- 첫 설정 · 편성 추천 · 사운드체크
+    def set_channel_name(self, channel, name):
+        ch = int(channel)
+        self._check("ch", ch)
+        before = self._name("ch", ch)
+        name = str(name).strip()
+        self.w.send(f"/ch/{ch}/name", name)
+        import time as _t
+        _t.sleep(0.05)
+        return {"채널": ch, "이전": before, "현재": self._name("ch", ch)}
+
+    def _dca_supported(self):
+        return False
+
+    def plan_setup(self, items, overwrite=False):
+        import church_setup as cs
+        try:
+            slots = cs.chosen_slots(items)
+        except ValueError as e:
+            raise ToolError(str(e))
+        if not slots:
+            raise ToolError("쓰는 악기·마이크를 하나 이상 고르세요.")
+        rows = []
+        for ch, key, nm, grp in slots:
+            if ch > self.LIMITS["ch"]:
+                continue
+            cur = self._name("ch", ch)
+            if cur == nm:
+                act = "이미 같음"
+            elif cur and not overwrite:
+                act = "건너뜀(이미 다른 이름)"
+            else:
+                act = "덮어씀" if cur else "이름 붙임"
+            rows.append({"채널": ch, "키": key, "현재": cur, "새이름": nm, "묶음": cs.GROUPS[grp][0], "처리": act})
+        dca = []
+        if self._dca_supported():
+            for g, (gname, _) in cs.GROUPS.items():
+                members = [r["채널"] for r in rows if r["묶음"] == gname and not r["처리"].startswith("건너뜀")]
+                if members:
+                    dca.append({"dca": cs.DCA_OF[g], "이름": gname, "채널": members})
+        return {"채널": rows, "DCA": dca,
+                "요약": f"이름 {sum(1 for r in rows if r['처리'] in ('이름 붙임', '덮어씀'))}곳 바뀜, "
+                        f"{sum(1 for r in rows if r['처리'].startswith('건너뜀'))}곳 건너뜀"
+                        + (f", DCA {len(dca)}개 배정" if dca else (" (이 콘솔은 DCA 자동 배정을 지원하지 않아 이름만 붙입니다)" if not self._dca_supported() else "")),
+                "안내": "게인·페이더·소리는 바꾸지 않습니다. 쓰지 않는 칸은 그대로 둡니다."}
+
+    def apply_setup(self, items, overwrite=False, confirmed=False):
+        plan = self.plan_setup(items, overwrite)
+        if not confirmed:
+            raise ToolError("채널 이름이 한꺼번에 바뀝니다: " + plan["요약"] + ". 사용자에게 계획을 보여 주고 확인받은 뒤 confirmed=true 로 다시 호출하세요.")
+        undo = {"names": {}, "dca": [], "dca_names": {}}
+        for r in plan["채널"]:
+            if r["처리"] in ("이름 붙임", "덮어씀"):
+                undo["names"][r["채널"]] = r["현재"]
+                self.w.send(f"/ch/{r['채널']}/name", r["새이름"])
+        for d in plan["DCA"]:
+            try:
+                undo["dca_names"][d["dca"]] = self._name("dca", d["dca"])
+                self.w.send(f"/dca/{d['dca']}/name", d["이름"])
+            except Exception:
+                pass
+            for ch in d["채널"]:
+                try:
+                    before = self.get_dca_assignments_for(ch)
+                    if d["dca"] not in before:
+                        self.set_dca_assign(ch, d["dca"], True)
+                        undo["dca"].append((ch, d["dca"]))
+                except ToolError:
+                    pass
+        self._setup_undo = undo
+        import time as _t
+        _t.sleep(0.1)
+        return {"적용됨": plan["요약"], "이름_바뀐_채널": sorted(undo["names"]), "DCA_배정": len(undo["dca"]), "되돌리기": "undo_setup"}
+
+    def get_dca_assignments_for(self, ch):
+        return []
+
+    def undo_setup(self):
+        u = getattr(self, "_setup_undo", None)
+        if not u:
+            raise ToolError("되돌릴 첫 설정 변경이 없습니다.")
+        for ch, old in u["names"].items():
+            self.w.send(f"/ch/{ch}/name", old)
+        for ch, d in u["dca"]:
+            try:
+                self.set_dca_assign(ch, d, False)
+            except ToolError:
+                pass
+        for d, old in u.get("dca_names", {}).items():
+            try:
+                self.w.send(f"/dca/{d}/name", old)
+            except Exception:
+                pass
+        self._setup_undo = None
+        return {"되돌림": True, "이름": len(u["names"]), "DCA": len(u["dca"])}
+
+    def suggest_scene(self):
+        """저장된 예배 순서 중 지금 '켜져 있는 채널' 구성이 가장 닮은 순서."""
+        from scenes import STORE
+        if not STORE.scenes:
+            raise ToolError("저장된 예배 순서가 없습니다. 먼저 '지금 상태 저장'으로 기준을 만들어 두세요.")
+        now = {}
+        for ch in self._used_channels():
+            m = self._num(f"/ch/{ch}/mute")
+            f = self._num(f"/ch/{ch}/fdr")
+            now[ch] = (not int(m or 0)) and f is not None and f > -60
+        now_on = {c for c, on in now.items() if on}
+        out = []
+        for sc in STORE.scenes:
+            v = sc.get("values", {})
+            chans = {int(a.split("/")[2]) for a in v if a.startswith("/ch/")}
+            if not chans:
+                continue
+            on = set()
+            for c in chans:
+                mute = v.get(f"/ch/{c}/mute")
+                fdr = v.get(f"/ch/{c}/fdr")
+                if mute is not None:
+                    if not int(mute) and (fdr is None or fdr > -60):
+                        on.add(c)
+                elif fdr is not None and fdr > -60:
+                    on.add(c)
+            union = on | now_on
+            score = 100.0 if not union else 100.0 * len(on & now_on) / len(union)
+            nm = lambda c: self._name("ch", c) or f"{c}번"
+            out.append({"이름": sc["name"], "편성": sc.get("lineup") or "", "일치율_%": round(score),
+                        "기준엔_켜짐_지금은_꺼짐": [nm(c) for c in sorted(on - now_on)],
+                        "지금은_켜짐_기준엔_없음": [nm(c) for c in sorted(now_on - on)],
+                        "id": sc["id"]})
+        out.sort(key=lambda r: -r["일치율_%"])
+        return {"추천": out[:3], "지금_켜진_채널_수": len(now_on),
+                "안내": "켜짐 = 뮤트가 아니고 페이더가 -60dB보다 위. 일치율이 낮으면 새 편성이니, 가장 가까운 것을 불러온 뒤 맞추고 '다른 이름으로' 저장하세요."}
+
+    # 사운드체크: 목표는 최대 입력 레벨 -9 dB (적정 -14 ~ -6 dB)
+    SC_TARGET, SC_LO, SC_HI = -9.0, -14.0, -6.0
+
+    @classmethod
+    def soundcheck_verdict(cls, peak_db):
+        p = float(peak_db)
+        if p <= -70:
+            return "신호없음", None, "신호가 거의 없어요. 마이크 연결·뮤트·팬텀 전원·입력 단자를 확인하세요."
+        delta = max(-12.0, min(12.0, round((cls.SC_TARGET - p) * 2) / 2))
+        if p > -3:
+            return "너무큼", delta, "찌그러질 위험이 있어요. 게인을 내리세요."
+        if p > cls.SC_HI:
+            return "조금큼", delta, "조금 커요. 게인을 약간 내리면 여유가 생겨요."
+        if p >= cls.SC_LO:
+            return "적정", 0.0, "좋아요. 이대로 두세요."
+        if p >= -24:
+            return "조금작음", delta, "조금 작아요. 게인을 올리면 잡음이 줄어요."
+        return "작음", delta, "많이 작아요. 게인을 올리세요(마이크가 입에서 먼지도 확인)."
+
+    def _gain_now(self, ch):
+        try:
+            addr = self._param_spec(ch, "gain")[0]
+            return self._num_opt(addr)
+        except (ToolError, TimeoutError):
+            return None
+
+    def soundcheck_judge(self, channel, peak_db):
+        ch = int(channel)
+        self._check("ch", ch)
+        verdict, delta, msg = self.soundcheck_verdict(peak_db)
+        cur = self._gain_now(ch)
+        r = {"채널": ch, "이름": self._name("ch", ch), "최대_입력레벨_dB": round(float(peak_db), 1), "판정": verdict, "안내": msg,
+             "지금_게인_dB": None if cur is None else round(cur, 1)}
+        if delta:
+            r["제안_게인_변경_dB"] = delta
+            if cur is not None:
+                r["제안_게인_dB"] = round(cur + delta, 1)
+            r["적용방법"] = "사용자가 원하면 set_channel_param(param=gain)으로 적용(3dB 넘게 올리면 확인 필요). 게인을 바꾼 뒤에는 다시 한 번 재 보도록 권하세요."
+        return r
+
+    def save_scene(self, name, include_monitor_sends=False, include_main_sends=False, include_bus_masters=False, lineup=None):
         from scenes import STORE
         scope = {"mute": True, "fader": True, "sends": bool(include_monitor_sends),
                  "mains": bool(include_main_sends), "buses": bool(include_bus_masters)}
-        s = STORE.upsert(name, self.capture_state(scope), scope)
+        s = STORE.upsert(name, self.capture_state(scope), scope, lineup=lineup)
         return {"저장됨": s["name"], "항목_수": len(s["values"])}
 
     def recall_scene(self, name, preview_only=False):
@@ -1397,6 +1763,166 @@ class WingTools:
         except ValueError as e:
             raise ToolError(str(e))
         return {"저장": t["name"], "항목_수": len([k for k in vals if not k.startswith("_")]), "출처": src}
+
+    # -------------------------------------------------- 미터 · RTA · 하울링 (WING·X32 공통)
+    CLIP_DB = -3.0
+    EQ_BANDS = 6          # WING 메인 EQ(STD 모델)의 일반 밴드 1~6
+
+    def meter_data(self):
+        """화면·AI 공용: 채널·버스·메인 레벨(dBFS)."""
+        m = self.w.meters()
+        t = min(v[0] for v in m.values())
+        chans = [{"ch": i + 1, "name": self._name("ch", i + 1), "db": round(db, 1)} for i, db in enumerate(m["ch"][1])]
+        buses = [{"bus": i + 1, "name": self._name("bus", i + 1), "db": round(db, 1)} for i, db in enumerate(m["bus"][1])]
+        main = [{"main": i + 1, "name": self._name("main", i + 1) or f"MAIN {i + 1}", "db": round(db, 1)}
+                for i, db in enumerate(m["main"][1])]
+        return {"channels": chans, "buses": buses, "main": main, "at": t}
+
+    def _rta_from(self, t, v):
+        n = len(v)
+        if n == 0:
+            raise ToolError("RTA 값을 받지 못했습니다. 콘솔에서 RTA 가 켜져 있는지 확인하세요.")
+        lo, hi = 20.0, 20000.0
+        return {"hz": [round(lo * (hi / lo) ** ((i + .5) / n)) for i in range(n)], "db": [round(x, 1) for x in v], "at": t}
+
+    def rta_data(self):
+        t, v = self.w.rta()
+        return self._rta_from(t, v)
+
+    def get_meters(self):
+        d = self.meter_data()
+        named = {c["ch"] for c in d["channels"] if c["name"]}
+        active = [c for c in d["channels"] if c["db"] > -80 and (c["name"] or c["db"] > -60)]
+        active.sort(key=lambda c: -c["db"])
+        return {
+            "소리나는_채널": [{"채널": c["ch"], "이름": c["name"], "dB": c["db"]} for c in active],
+            "클립_위험": [c["ch"] for c in active if c["db"] > self.CLIP_DB],
+            "이름있는데_조용한_채널": [c["ch"] for c in d["channels"] if c["ch"] in named and c["db"] <= -80],
+            "버스": [{"버스": b["bus"], "이름": b["name"], "dB": b["db"]} for b in d["buses"] if b["db"] > -80],
+            "메인": d["main"],
+            "안내": "순간 값입니다. 말하는 중·연주 중에 두세 번 보세요. dB 는 0(최대)에서 얼마나 낮은지입니다.",
+        }
+
+    def get_rta(self):
+        d = self.rta_data()
+        pairs = sorted(zip(d["hz"], d["db"]), key=lambda p: -p[1])[:5]
+        return {"가장_큰_대역_Hz": [{"Hz": h, "dB": x} for h, x in pairs], "대역_수": len(d["hz"]),
+                "안내": "하울링은 보통 한두 대역이 좁게 솟습니다. 같은 대역이 계속 가장 크면 그 주파수를 의심하세요."}
+
+    def detect_feedback(self, samples=12, gap=0.12):
+        import x32_osc
+        frames, last, hz = [], None, None
+        deadline = time.time() + samples * gap * 4 + 1.5
+        while len(frames) < samples and time.time() < deadline:
+            d = self.rta_data()
+            if d["at"] != last:
+                frames.append(d["db"])
+                last, hz = d["at"], d["hz"]
+            time.sleep(gap)
+        if len(frames) < 4:
+            raise ToolError("RTA 값을 충분히 받지 못했습니다. 콘솔에서 RTA 입력이 켜져 있는지 확인하세요.")
+        found = x32_osc.find_feedback(frames, hz)
+        return {"하울링_의심": [{"Hz": c["hz"], "솟은_정도_dB": c["prom"], "크기_dB": c["level"], "커지는_중": c["rising"]} for c in found],
+                "판단": ("뚜렷하게 솟은 대역이 없습니다. 지금은 하울링이 아닐 수 있어요." if not found else
+                         "가장 위가 가장 의심되는 주파수입니다. 커지는 중이면 더 확실합니다."),
+                "안내": "RTA 입력이 메인 LR 일 때 가장 정확합니다. 하울링이 나는 순간에 다시 시험해 보세요."}
+
+    def _eq_model_ok(self):
+        """WING 은 EQ 모델(STD, SOUL …)마다 주소가 다릅니다. STD 일 때만 노치를 걸어요."""
+        try:
+            mdl = text_of(self.w.get("/main/1/eq/mdl")).strip().upper()
+        except TimeoutError:
+            return True
+        return mdl in ("", "STD")
+
+    def _get_band_type(self, b):
+        return None
+
+    def _set_band_type(self, b, v):
+        pass
+
+    def _main_band(self, b):
+        return {"g": number_of(self.w.get(f"/main/1/eq/{b}g")), "f": number_of(self.w.get(f"/main/1/eq/{b}f")),
+                "q": number_of(self.w.get(f"/main/1/eq/{b}q")), "type": self._get_band_type(b)}
+
+    def apply_feedback_notch(self, freq_hz, cut_db=6, confirmed=False):
+        f = max(20.0, min(20000.0, float(freq_hz)))
+        cut = max(1.0, min(12.0, abs(float(cut_db))))
+        if not confirmed:
+            raise ToolError(f"메인 EQ 의 빈 밴드에 {f:.0f} Hz 를 {cut:.0f} dB 깎는 좁은 노치를 겁니다. 메인 소리가 바뀌니 "
+                            "사용자에게 확인받은 뒤 confirmed=true 로 다시 호출하세요.")
+        if not self._eq_model_ok():
+            raise ToolError("메인 EQ 모델이 STD 가 아니라서 이 프로그램이 안전하게 노치를 걸 수 없습니다. 콘솔에서 직접 깎아 주세요.")
+        band = None
+        for b in range(1, self.EQ_BANDS + 1):
+            cur = self._main_band(b)
+            if abs(cur["g"] or 0) < 0.1:
+                band, prev = b, cur
+                break
+        if band is None:
+            raise ToolError(f"메인 EQ {self.EQ_BANDS}개 밴드가 모두 쓰이고 있어 노치를 걸 자리가 없습니다. 콘솔에서 안 쓰는 밴드를 비워 주세요.")
+        eq_was_on = bool(number_of(self.w.get("/main/1/eq/on")))
+        self._set_band_type(band, None)
+        self.w.set(f"/main/1/eq/{band}f", f)
+        self.w.set(f"/main/1/eq/{band}q", 8.0)
+        self.w.set(f"/main/1/eq/{band}g", -cut)
+        if not eq_was_on:
+            self.w.set("/main/1/eq/on", 1)
+        self._fb_undo = {"band": band, "prev": prev, "eq_was_on": eq_was_on, "hz": f}
+        return {"걸었음": {"밴드": band, "Hz": round(number_of(self.w.get(f"/main/1/eq/{band}f"))), "깎음_dB": -cut},
+                "메인EQ": "켜짐", "안내": "계속 나면 같은 주파수를 한 번 더 깎거나 마이크 위치·볼륨을 줄이세요. 되돌리려면 undo_feedback_notch."}
+
+    def undo_feedback_notch(self):
+        u = getattr(self, "_fb_undo", None)
+        if not u:
+            raise ToolError("되돌릴 하울링 노치가 없습니다.")
+        b, p = u["band"], u["prev"]
+        self.w.set(f"/main/1/eq/{b}g", p["g"])
+        self.w.set(f"/main/1/eq/{b}f", p["f"])
+        self.w.set(f"/main/1/eq/{b}q", p["q"])
+        if p["type"] is not None:
+            self._set_band_type(b, p["type"])
+        if not u["eq_was_on"]:
+            self.w.set("/main/1/eq/on", 0)
+        self._fb_undo = None
+        return {"되돌림": {"밴드": b, "Hz": u["hz"]}}
+
+    # -------------------------------------------------- X32/M32 전용 (WING 에는 없음)
+    def _x32_only(self, what):
+        raise ToolError(f"‘{what}’ 은(는) X32/M32 전용 기능입니다. WING 에서는 쓸 수 없습니다.")
+
+    def get_dca_assignments(self):
+        self._x32_only("DCA 배정 보기")
+
+    def set_dca_assign(self, *a, **k):
+        self._x32_only("DCA 배정")
+
+    def list_console_scenes(self):
+        self._x32_only("콘솔 Scene 목록")
+
+    def sends_on_fader(self, on=None):
+        self._x32_only("Sends on Fader")
+
+    def get_output_patch(self, group=None):
+        self._x32_only("출력 단자 보기")
+
+    def set_output_patch(self, group, number, source, position=None, confirmed=False):
+        self._x32_only("출력 단자 바꾸기")
+
+    def save_console_scene(self, index, name, note="", confirmed=False):
+        self._x32_only("콘솔 Scene 저장")
+
+    def get_scene_safes(self, index):
+        self._x32_only("Scene Safes 보기")
+
+    def set_scene_safes(self, index, groups):
+        self._x32_only("Scene Safes 설정")
+
+    def set_effect_type(self, slot, type, confirmed=False):
+        self._x32_only("이펙트 종류 바꾸기")
+
+    def recall_console_scene(self, *a, **k):
+        self._x32_only("콘솔 Scene 불러오기")
 
     # -------------------------------------------------- dispatcher
     def run(self, name, args):

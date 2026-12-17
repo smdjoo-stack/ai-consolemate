@@ -5,8 +5,13 @@
 실제 콘솔의 모든 동작을 흉내 내지는 않습니다(이름·페이더·뮤트·센드 정도).
 """
 
+import math
+import os
+import random
 import socket
+import struct
 import threading
+import time
 
 from wing_osc import OSC_PORT, DISCOVERY_PORT, decode, encode
 
@@ -128,6 +133,12 @@ for n in range(1, 16):                                          # USB(PC) 1-15 �
 state["/$ctl/OSC/ronly"] = 0
 
 # 메인 출력 2~4, 채널 → 메인 센드, 메인/버스 → 매트릭스 센드
+state["/main/1/eq/on"] = 0
+for b in range(1, 5):
+    state[f"/main/1/eq/{b}g"] = 0.0
+    state[f"/main/1/eq/{b}f"] = 1000.0
+    state[f"/main/1/eq/{b}q"] = 1.0
+state["/main/1/eq/3g"] = 2.0          # 3번 밴드는 이미 쓰는 중
 state["/main/2/name"] = "CENTER"
 state["/main/4/name"] = "YOUTUBE"
 state["/mtx/1/name"] = "BABY"
@@ -210,6 +221,97 @@ def serve_discovery():
             s.sendto(b"WING,127.0.0.1,SIMULATOR,wing-fullsize,TEST0000,3.0.6", addr)
 
 
+# ---------------------------------------------------------------- 미터 (TCP 2222 + UDP) — Maillot 'WING Remote Protocols' V3.1.0 기준
+meter_subs = {}      # (ip, 포트, 보고서번호) → [종류, 개수, 만료]
+
+
+def meter_packet(rid, kind, count, t):
+    if kind == 0xAA:         # RTA 120칸
+        vals = [int(256 * max(-90, -20 - 25 * (i / 120) + 5 * math.sin(t * 3 + i / 5)
+                              + (24 if os.environ.get("SIM_FEEDBACK") and i == 86 else 0))) for i in range(120)]
+    else:                    # 항목당 8개: 입력 L·R, 출력 L·R, 게이트 키·게인, 다이내믹스 키·게인
+        vals = []
+        for n in range(count):
+            db = (-30 + 12 * math.sin(t * 2 + n) + random.uniform(-3, 3)) if (n < 14 or kind != 0xA0) else -90
+            v = int(256 * min(db, 0))
+            vals += [v + 256, v + 256, v, v - 256, 0, 0, 0, 0]
+    return struct.pack(">I", rid) + struct.pack(">%dh" % len(vals), *vals)
+
+
+def native_client(conn, ip):
+    buf = b""
+    port = None
+    mine = set()
+    try:
+        while True:
+            data = conn.recv(4096)
+            if not data:
+                break
+            buf += data
+            while True:
+                i = buf.find(b"\xDF\xD3")
+                if i < 0 or len(buf) < i + 3:
+                    break
+                tok = buf[i + 2]
+                if tok == 0xD3 and len(buf) >= i + 5:                      # 받을 UDP 포트
+                    port = struct.unpack(">H", buf[i + 3:i + 5])[0]
+                    buf = buf[i + 5:]
+                elif tok == 0xD4 and len(buf) >= i + 7:                    # 보고서 번호
+                    rid = struct.unpack(">I", buf[i + 3:i + 7])[0]
+                    if len(buf) == i + 7:                                  # 뒤에 아무것도 없으면 연장인지 아직 모름
+                        pass
+                    if len(buf) > i + 7 and buf[i + 7] == 0xDC:
+                        if 0xDE not in buf[i + 7:]:
+                            break
+                        j = buf.index(b"\xDE", i + 7)
+                        ents = buf[i + 8:j]
+                        kind = ents[0]
+                        count = len(ents) - 1
+                        meter_subs[(ip, port, rid)] = [kind, count, time.time() + 5]
+                        mine.add((ip, port, rid))
+                        buf = buf[j + 1:]
+                    else:
+                        if (ip, port, rid) in meter_subs:                  # 연장
+                            meter_subs[(ip, port, rid)][2] = time.time() + 5
+                        buf = buf[i + 7:]
+                else:
+                    break
+            buf = buf[-64:]
+    except OSError:
+        pass
+    finally:
+        for key in mine:
+            meter_subs.pop(key, None)
+        conn.close()
+
+
+def serve_native():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", DISCOVERY_PORT))
+    srv.listen(5)
+    out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def send_loop():
+        while True:
+            time.sleep(0.1)
+            now = time.time()
+            for key in list(meter_subs):
+                kind, count, exp = meter_subs[key]
+                if exp < now:
+                    meter_subs.pop(key, None)
+                    continue
+                try:
+                    out.sendto(meter_packet(key[2], kind, count, now), (key[0], key[1]))
+                except OSError:
+                    meter_subs.pop(key, None)
+    threading.Thread(target=send_loop, daemon=True).start()
+    while True:
+        conn, addr = srv.accept()
+        threading.Thread(target=native_client, args=(conn, addr[0]), daemon=True).start()
+
+
 if __name__ == "__main__":
     threading.Thread(target=serve_discovery, daemon=True).start()
+    threading.Thread(target=serve_native, daemon=True).start()
     serve_osc()

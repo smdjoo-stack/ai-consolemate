@@ -9,6 +9,7 @@
 
 import math
 import re
+import struct
 import socket
 import threading
 import time
@@ -145,6 +146,14 @@ def translate(addr):
             p, mixp = f"/dca/{n}", f"/dca/{n}"
         else:
             return None
+        if kind == "main" and n == 1:      # 메인 LR 의 6밴드 EQ
+            if rest == "eq/on":
+                return ("bool", "/main/st/eq/on", None)
+            e = re.fullmatch(r"eq/([1-6])([gfq])", rest)
+            if e:
+                band, part = e.group(1), e.group(2)
+                return {"g": ("lin", f"/main/st/eq/{band}/g", (-15, 15)), "f": ("log", f"/main/st/eq/{band}/f", (20, 20000)),
+                        "q": ("log", f"/main/st/eq/{band}/q", (10, 0.3))}[part]
         if rest in ("name", "$name"):
             return ("text", f"{p}/config/name", None)
         if rest == "fdr":
@@ -186,6 +195,7 @@ class X32Client:
         self._sock.bind(("", 0))
         self._lock = threading.Lock()
         self._blocks = (0.0, None)
+        self._meters = MeterStream(host, port)
 
     # ---- 날것의 X32 주소
     def _drain(self):
@@ -198,10 +208,10 @@ class X32Client:
         finally:
             self._sock.setblocking(True)
 
-    def raw_get(self, address):
+    def raw_get(self, address, args=()):
         with self._lock:
             self._drain()
-            self._sock.sendto(encode(address), (self.host, self.port))
+            self._sock.sendto(encode(address, list(args)), (self.host, self.port))
             deadline = time.time() + self.timeout
             while True:
                 remaining = deadline - time.time()
@@ -337,8 +347,153 @@ class X32Client:
         time.sleep(0.02)
         return self.get(address)
 
+    # ---- 미터 · RTA
+    def meters(self):
+        """(시각, [dB...]) — /meters/1 묶음."""
+        return self._meters.read(METER_ALL)
+
+    def rta(self):
+        """(시각, [dB...]) — RTA 막대들(왼쪽이 저음)."""
+        return self._meters.read(METER_RTA)
+
     def close(self):
+        self._meters.IDLE = 0
         self._sock.close()
+
+
+# ---------------------------------------------------------------- 미터 · RTA
+METER_ALL = "/meters/1"      # 채널·AUX·FX·버스·매트릭스·메인 (한 묶음)
+METER_RTA = "/meters/15"     # RTA
+# /meters/1 안의 위치 (비공식 문서 기준, 실제 콘솔 확인 필요)
+M_CH, M_AUX, M_FX, M_BUS, M_MTX, M_MAIN = 0, 32, 40, 48, 64, 70
+
+
+def _to_db(v):
+    return NEG_INF if v <= 1e-7 else max(NEG_INF, 20 * math.log10(v))
+
+
+def parse_meter_blob(blob, as_linear=True):
+    """/meters/N 응답(blob) → dB 목록.
+    blob = [개수(리틀엔디언 int32)][값들]. 값이 32비트 실수(선형 크기)이면 dB 로 바꾸고,
+    16비트 정수이면 256 으로 나눈 값을 dB 로 봅니다. 길이로 둘을 구분합니다."""
+    if len(blob) < 4:
+        return []
+    n = struct.unpack("<i", blob[:4])[0]
+    body = blob[4:]
+    if n <= 0:
+        return []
+    if len(body) == 4 * n:   # 4바이트씩(실수)
+        vals = struct.unpack("<%df" % n, body[:4 * n])
+        return [_to_db(v) if as_linear else v for v in vals]
+    n = min(n, len(body) // 2)
+    return [max(NEG_INF, v / 256.0) for v in struct.unpack("<%dh" % n, body[:2 * n])]
+
+
+class MeterStream:
+    """미터 묶음을 콘솔에서 받아 최신 값을 보관합니다. 콘솔은 10초 동안만 보내 주므로 5초마다 다시 신청하고,
+    읽는 사람이 15초 동안 없으면 스스로 멈춥니다. 일반 조회와 겹치지 않게 별도 소켓을 씁니다."""
+    RENEW = 5.0
+    IDLE = 15.0
+
+    def __init__(self, host, port=OSC_PORT):
+        self.host, self.port = host, port
+        self.latest = {}                  # 주소 → (시각, [dB...])
+        self.paths = set()
+        self._sock = None
+        self._thread = None
+        self._lock = threading.Lock()
+        self._last_read = 0.0
+
+    def _ensure(self, path):
+        with self._lock:
+            self._last_read = time.time()
+            if path not in self.paths:
+                self.paths.add(path)
+                self._send(path)
+            if self._thread is None or not self._thread.is_alive():
+                self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self._sock.bind(("", 0))
+                self._sock.settimeout(0.3)
+                for pth in self.paths:
+                    self._send(pth)
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+
+    def _send(self, path):
+        if self._sock is not None:
+            try:
+                self._sock.sendto(encode("/meters", [path]), (self.host, self.port))
+            except OSError:
+                pass
+
+    def _run(self):
+        renewed = time.time()
+        sock = self._sock
+        while time.time() - self._last_read < self.IDLE:
+            if time.time() - renewed > self.RENEW:
+                for pth in list(self.paths):
+                    self._send(pth)
+                renewed = time.time()
+            try:
+                data, _ = sock.recvfrom(8192)
+            except (socket.timeout, ConnectionResetError):
+                continue
+            except OSError:
+                break
+            try:
+                addr, args = decode(data)
+            except Exception:
+                continue
+            blob = next((a for a in args if isinstance(a, (bytes, bytearray))), None)
+            if blob is not None and addr in self.paths:
+                self.latest[addr] = (time.time(), parse_meter_blob(bytes(blob)))
+        try:
+            sock.close()
+        except OSError:
+            pass
+        with self._lock:
+            self.paths.clear()
+
+    def read(self, path, wait=1.2):
+        """가장 최근 값. 아직 없으면 잠깐 기다립니다. (시각, [dB...])"""
+        self._ensure(path)
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            v = self.latest.get(path)
+            if v and time.time() - v[0] < 2.0:
+                return v
+            time.sleep(0.03)
+        raise TimeoutError("X32 미터 응답 없음. 콘솔 IP와 네트워크 연결을 확인하세요.")
+
+
+# ---------------------------------------------------------------- 하울링 감지
+def find_feedback(frames, hz, min_prom=8.0, floor=-55.0):
+    """RTA 여러 장(dB 목록들) → 하울링 의심 주파수.
+    한 대역이 (1) 계속 이웃보다 min_prom dB 이상 솟아 있고 (2) 충분히 크며 (3) 점점 커지면 더 의심합니다.
+    [{hz, prom, level, rising}] 를 솟은 정도 순으로."""
+    if not frames:
+        return []
+    n = len(frames[0])
+    k = len(frames)
+    mean = [sum(f[i] for f in frames) / k for i in range(n)]
+    out = []
+    for i in range(n):
+        near = [mean[j] for j in range(max(0, i - 6), min(n, i + 7)) if abs(j - i) >= 3]
+        if len(near) < 3:
+            continue
+        base = sum(near) / len(near)
+        prom_each = []
+        for f in frames:
+            nb = [f[j] for j in range(max(0, i - 6), min(n, i + 7)) if abs(j - i) >= 3]
+            prom_each.append(f[i] - sum(nb) / len(nb))
+        prom = min(prom_each)
+        if prom < min_prom or mean[i] < floor or mean[i] < mean[max(0, i - 1)] or mean[i] < mean[min(n - 1, i + 1)]:
+            continue
+        third = max(1, k // 3)
+        rising = (sum(f[i] for f in frames[-third:]) / third) - (sum(f[i] for f in frames[:third]) / third) >= 1.0
+        out.append({"hz": hz[i], "prom": round(prom, 1), "level": round(mean[i], 1), "rising": rising})
+    out.sort(key=lambda c: -c["prom"])
+    return out[:4]
 
 
 # ---------------------------------------------------------------- 콘솔 찾기

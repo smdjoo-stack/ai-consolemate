@@ -55,7 +55,7 @@ class SceneStore:
                     return s
         return None
 
-    def upsert(self, name, values, scope, sid=None):
+    def upsert(self, name, values, scope, sid=None, lineup=None):
         name = str(name).strip()[:30]
         if not name:
             raise ValueError("이름을 입력해 주세요.")
@@ -66,6 +66,8 @@ class SceneStore:
                 s = {"id": uuid.uuid4().hex[:8], "name": name, "color": COLORS[len(self.scenes) % len(COLORS)], "created": now}
                 self.scenes.append(s)
             s.update({"name": name, "values": values, "scope": scope, "updated": now})
+            if lineup is not None:
+                s["lineup"] = str(lineup).strip()[:12]
             self._write()
             return s
 
@@ -88,6 +90,14 @@ class SceneStore:
             if other and other["id"] != sid:
                 raise ValueError("같은 이름이 이미 있습니다.")
             s["name"] = name
+            self._write()
+
+    def set_lineup(self, sid, lineup):
+        with self.lock:
+            s = self.find(sid)
+            if not s:
+                raise KeyError("없는 순서입니다.")
+            s["lineup"] = str(lineup or "").strip()[:12]
             self._write()
 
     def move(self, sid, delta):

@@ -35,6 +35,9 @@ def encode(address: str, args=()) -> bytes:
         elif isinstance(a, str):
             tags += "s"
             data += _osc_str(a)
+        elif isinstance(a, (bytes, bytearray)):
+            tags += "b"
+            data += struct.pack(">i", len(a)) + bytes(a) + b"\x00" * ((-len(a)) % 4)
         else:
             raise TypeError(f"지원하지 않는 OSC 값: {a!r}")
     return _osc_str(address) + _osc_str(tags) + data
@@ -63,6 +66,10 @@ def decode(buf: bytes):
         elif t == "s":
             s, i = _read_str(buf, i)
             args.append(s)
+        elif t == "b":
+            n = struct.unpack(">i", buf[i:i + 4])[0]
+            args.append(bytes(buf[i + 4:i + 4 + n]))
+            i += 4 + ((n + 3) & ~3)
         else:
             break
     return address, args
@@ -126,6 +133,155 @@ def discover(timeout: float = 1.5):
     return list(found.values())
 
 
+# ---------------------------------------------------------------- 미터 · RTA (WING 고유 방식)
+# WING 의 미터는 OSC 가 아니라 TCP 2222(제어) + UDP(미터 값) 입니다.
+# 근거: Patrick-Gilles Maillot, "WING Remote Protocols" V3.1.0, 'Channel 3: Metering' (Table 4, 5).
+#  - 요청: DF D3 (3번 채널) + D3 <UDP 포트 2바이트> 로 받을 포트를 알리고,
+#          D4 <보고서 번호 4바이트> DC <종류 토큰, 번호(0부터)...> DE 로 묶음을 요청. 5초 안에 D4 <번호> 만 다시 보내면 연장.
+#  - 응답(UDP): <보고서 번호 4바이트> + 2바이트(부호 있음, 빅엔디언) 값들. 값/256 = dB.
+#  - 채널·AUX·버스·메인·매트릭스 한 개당 8개 값: 입력 L·R, 출력 L·R, 게이트 키·게인, 다이내믹스 키·게인. (출력 L·R = 3·4번째)
+#  - RTA: 값 120개(1/12 옥타브 간격 추정).
+NATIVE_PORT = 2222
+T_CHANNEL, T_BUS, T_MAIN, T_RTA = 0xA0, 0xA2, 0xA3, 0xAA
+METER_KEEPALIVE = 3.0         # 콘솔은 5초 동안 연장이 없으면 멈춤
+DATA_KEEPALIVE = 7.0          # TCP 는 10초 동안 신호가 없으면 끊음 (libwing 기준)
+METER_REQUESTS = {            # 보고서 번호 → (이름, 종류 토큰, 개수)  개수 None = 번호 없는 단일 항목
+    1: ("ch", T_CHANNEL, 40), 2: ("bus", T_BUS, 16), 3: ("main", T_MAIN, 4), 4: ("rta", T_RTA, None),
+}
+
+
+def build_port_token(udp_port):
+    return b"\xDF\xD3" + b"\xD3" + struct.pack(">H", udp_port)
+
+
+def build_meter_request(req_id, kind, count):
+    idx = bytes(range(count)) if count else b""
+    return b"\xDF\xD3" + b"\xD4" + struct.pack(">I", req_id) + b"\xDC" + bytes([kind]) + idx + b"\xDE"
+
+
+def build_meter_renew(req_id):
+    return b"\xDF\xD3" + b"\xD4" + struct.pack(">I", req_id)
+
+
+def parse_meter_packet(pkt):
+    """UDP 패킷 → (보고서 번호, [dB...])."""
+    if len(pkt) < 6:
+        return None, []
+    rid = struct.unpack(">I", pkt[:4])[0]
+    n = (len(pkt) - 4) // 2
+    vals = struct.unpack(">%dh" % n, pkt[4:4 + 2 * n])
+    return rid, [max(-144.0, v / 256.0) for v in vals]
+
+
+def entry_levels(vals, count):
+    """묶음 값 → 항목별 레벨. 항목당 값은 8개(출력 L·R 이 3·4번째)이며, 개수가 다르면 (전체 ÷ 항목 수)로 나눕니다."""
+    if not count or not vals:
+        return []
+    blk = max(1, len(vals) // count)
+    out = []
+    for i in range(count):
+        part = vals[i * blk:(i + 1) * blk]
+        if not part:
+            out.append(-144.0)
+        elif blk >= 4:
+            out.append(max(part[2:4]))
+        else:
+            out.append(max(part))
+    return out
+
+
+class WingMeterStream:
+    """WING 미터를 받아 최신 값을 보관합니다. 읽는 사람이 15초 동안 없으면 스스로 멈춥니다."""
+    IDLE = 15.0
+
+    def __init__(self, host, port=NATIVE_PORT):
+        self.host, self.port = host, port
+        self.latest = {}              # 이름 → (시각, [dB...])
+        self._tcp = None
+        self._thread = None
+        self._lock = threading.Lock()
+        self._last_read = 0.0
+
+    def _start(self):
+        tcp = socket.create_connection((self.host, self.port), timeout=2.0)
+        tcp.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        tcp.sendall(b"\xDF\xD1")
+        for _ in range(20):           # 포트 번호 바이트에 0xDF(이스케이프)가 끼면 구분이 깨지므로 피함
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.bind(("", 0))
+            pt = udp.getsockname()[1]
+            if pt >> 8 != 0xDF and pt & 0xFF != 0xDF:
+                break
+            udp.close()
+        udp.settimeout(0.3)
+        self._port = udp.getsockname()[1]
+        tcp.sendall(build_port_token(self._port))
+        for rid, (_, kind, count) in METER_REQUESTS.items():
+            tcp.sendall(build_meter_request(rid, kind, count))
+        self._tcp = tcp
+        self._thread = threading.Thread(target=self._run, args=(tcp, udp), daemon=True)
+        self._thread.start()
+
+    def _run(self, tcp, udp):
+        import select
+        t_meter = t_data = time.time()
+        try:
+            while time.time() - self._last_read < self.IDLE:
+                now = time.time()
+                if now - t_meter > METER_KEEPALIVE:
+                    for rid in METER_REQUESTS:
+                        tcp.sendall(build_meter_renew(rid))
+                    t_meter = now
+                if now - t_data > DATA_KEEPALIVE:
+                    tcp.sendall(b"\xDF\xD1")
+                    t_data = now
+                r, _, _ = select.select([udp, tcp], [], [], 0.3)
+                if tcp in r:
+                    if not tcp.recv(65536):          # 콘솔이 끊음
+                        break
+                if udp in r:
+                    try:
+                        pkt, _ = udp.recvfrom(8192)
+                    except (socket.timeout, ConnectionResetError):
+                        continue
+                    rid, vals = parse_meter_packet(pkt)
+                    spec = METER_REQUESTS.get(rid)
+                    if spec:
+                        name, _, count = spec
+                        self.latest[name] = (time.time(), vals if count is None else entry_levels(vals, count))
+        except OSError:
+            pass
+        finally:
+            for sk in (tcp, udp):
+                try:
+                    sk.close()
+                except OSError:
+                    pass
+            with self._lock:
+                self._tcp = None
+                self.latest.clear()
+
+    def read(self, names, wait=1.5):
+        """{이름: (시각, [dB...])} — 요청한 이름이 모두 올 때까지 잠깐 기다림."""
+        with self._lock:
+            self._last_read = time.time()
+            if self._tcp is None:
+                try:
+                    self._start()
+                except OSError as e:
+                    raise TimeoutError(f"WING 미터 연결 실패 ({self.host}:{self.port}). 콘솔 IP와 네트워크 연결을 확인하세요. ({e})")
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            got = {n: self.latest.get(n) for n in names}
+            if all(v and time.time() - v[0] < 2.0 for v in got.values()):
+                return got
+            time.sleep(0.03)
+        raise TimeoutError("WING 미터 응답 없음. 콘솔 연결을 확인하세요.")
+
+    def stop(self):
+        self.IDLE = 0
+
+
 # ---------------------------------------------------------------- 클라이언트
 class WingClient:
     def __init__(self, host: str, port: int = OSC_PORT, timeout: float = 1.0):
@@ -135,6 +291,14 @@ class WingClient:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.bind(("", 0))
         self._lock = threading.Lock()
+        self._meters = WingMeterStream(host)
+
+    def meters(self):
+        """{'ch': (시각, [40개 dB]), 'bus': (...16), 'main': (...4)}"""
+        return self._meters.read(("ch", "bus", "main"))
+
+    def rta(self):
+        return self._meters.read(("rta",))["rta"]
 
     def _drain(self):
         self._sock.setblocking(False)
@@ -184,4 +348,5 @@ class WingClient:
         return self.get(address)
 
     def close(self):
+        self._meters.stop()
         self._sock.close()
