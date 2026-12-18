@@ -2590,7 +2590,7 @@ function toast(msg, err = false) {
 async function post(path, body) {
   const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
   const d = await r.json().catch(() => ({ error: '프로그램 응답 오류' }));
-  if (d.error) { const err = new Error(d.error); err.needConfirm = !!d.needConfirm; throw err; }
+  if (d.error) { const err = new Error(d.error); err.needConfirm = !!d.needConfirm; err.confirmToken = d.confirmToken || null; err.plan = Array.isArray(d.plan) ? d.plan : []; throw err; }
   return d;
 }
 async function loadScenes() {
@@ -2608,6 +2608,7 @@ function renderScenes() {
   } else {
     list.innerHTML = scenes.scenes.map((s, i) => {
       const st = s.incompatible ? '<span class="sc-state">다른 기종용 — 이 콘솔에서는 쓸 수 없음</span>'
+        : s.unknown ? '<span class="sc-state" title="콘솔이 일부 값을 알려 주지 않아 비교할 수 없어요">읽지 못해 비교 불가</span>'
         : s.diff === 0 ? '<span class="sc-state match">✓ 지금 상태</span>'
         : s.diff == null ? '<span class="sc-state">확인 중</span>' : `<span class="sc-state">${s.diff}곳 다름</span>`;
       return `<div class="scene ${s.id === scenes.active ? 'active' : ''}" style="--sc:${esc(s.color || '#8b6cff')}" data-id="${esc(s.id)}">
@@ -2644,17 +2645,17 @@ async function openApply(id) {
   const s = scenes.scenes.find(x => x.id === id); if (!s) return;
   let p;
   try { p = await post('/api/scenes/preview', { id }); } catch (e) { return toast(e.message, true); }
-  const n = p.changes.length;
+  const n = p.changes.length, u = p.unknown || 0;
   openDialog(`
     <header><h3>‘${esc(s.name)}’(으)로 전환할까요?</h3>
-      <p>${n ? `${n}곳이 바뀝니다. 페이더는 1초 동안 부드럽게 움직여요.` : '이미 이 상태입니다. 바뀔 것이 없어요.'}</p></header>
+      <p>${u ? `콘솔이 현재 값을 알려 주지 않은 항목이 ${u}개 있어 비교·전환할 수 없어요. 콘솔 연결을 확인한 뒤 다시 열어 주세요.` : n ? `${n}곳이 바뀝니다. 페이더는 1초 동안 부드럽게 움직여요.` : '이미 이 상태입니다. 바뀔 것이 없어요.'}</p></header>
     <div class="body">${n ? `<ul class="chg">${p.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul>` : ''}</div>
     <footer>
-      ${n ? '<label class="opt" style="padding:4px 6px"><input type="checkbox" id="smooth" checked><span>부드럽게 전환</span></label>' : ''}
+      ${n && !u ? '<label class="opt" style="padding:4px 6px"><input type="checkbox" id="smooth" checked><span>부드럽게 전환</span></label>' : ''}
       <button id="cmp" type="button" title="바꾸지 않고 기준과 다른 점만 자세히 봅니다">기준과 비교</button>
       <span class="grow-sp"></span>
       <button value="cancel">${n ? '취소' : '닫기'}</button>
-      ${n ? '<button class="primary" id="go" value="">전환하기</button>' : ''}
+      ${n && !u ? '<button class="primary" id="go" value="">전환하기</button>' : ''}
     </footer>`, d => {
     d.querySelector('#cmp').onclick = () => openCompare(id);
     const go = d.querySelector('#go'); if (!go) return;
@@ -2662,11 +2663,17 @@ async function openApply(id) {
       ev.preventDefault(); go.disabled = true; go.textContent = '전환 중…';
       try {
         const smooth = d.querySelector('#smooth').checked;
-        let r;
-        try { r = await post('/api/scenes/apply', { id, smooth }); }
-        catch (e) {      // 레벨을 크게 올리는 전환은 서버가 확인을 요구한다 → 사용자가 동의하면 confirmed 로 다시 보냄
-          if (!e.needConfirm || !confirm(e.message + '\n\n그래도 전환할까요?')) throw e;
-          r = await post('/api/scenes/apply', { id, smooth, confirmed: true });
+        let r, tok = null, seen = null;
+        for (let tries = 0; ; tries++) {
+          try { r = await post('/api/scenes/apply', { id, smooth, confirmToken: tok }); break; }
+          catch (e) {      // 레벨을 크게 올리는 전환은 서버가 확인을 요구한다 → 사용자가 본 내용의 확인 토큰을 붙여 다시 보냄(그 사이 콘솔이 바뀌면 새 내용으로 다시 묻는다)
+            if (!e.needConfirm || !e.confirmToken || tries >= 3) throw e;
+            // 메시지에는 토큰이 묶는 계획 전체(큰 상승·켜기/뮤트 풀기·그 밖의 모든 변경)가 들어 있다. 확인하는 사이 계획이 바뀌었으면 새로 생긴 항목을 맨 위에 따로 보여 준다
+            const plan = e.plan || [], fresh = seen ? plan.filter(x => !seen.has(x)) : [];
+            const head = fresh.length ? `⚠ 확인하는 사이 계획이 바뀌었어요. 새로 생긴 항목:\n - ${fresh.join('\n - ')}\n\n` : '';
+            if (!confirm(head + e.message + '\n\n그래도 전환할까요?')) throw e;
+            seen = new Set(plan); tok = e.confirmToken;
+          }
         }
         closeDialog(); toast(`‘${s.name}’(으)로 전환했어요 · ${r.changed}곳`);
       } catch (e) { go.disabled = false; go.textContent = '전환하기'; toast(e.message, true); }

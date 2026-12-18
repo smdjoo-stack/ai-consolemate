@@ -1,6 +1,7 @@
 """AI 가 사용할 수 있는 WING 조작 도구들 (정의 + 실행)."""
 
 import json
+import math
 import time
 
 import safety
@@ -306,10 +307,10 @@ TOOLS = [
     {
         "name": "recall_scene",
         "description": "저장된 '예배 순서'로 콘솔을 전환합니다(페이더는 1초 동안 부드럽게). 사용자가 그 순서로 바꾸라고 분명히 요청했을 때만 쓰세요. "
-                       "무엇이 바뀌는지만 보려면 preview_only=true. 레벨을 한 번에 10 dB 넘게 올리는 항목이 있으면 확인을 요구하니, 바뀔 내용을 사용자에게 보여 주고 동의받은 뒤 confirmed=true 로 다시 호출하세요.",
+                       "무엇이 바뀌는지만 보려면 preview_only=true. 레벨을 한 번에 10 dB 넘게 올리는 항목이 있으면 확인을 요구하니, 오류에 든 바뀔 내용을 사용자에게 그대로 보여 주고 동의받은 뒤 오류에 적힌 confirm_token 값을 붙여 다시 호출하세요(그 사이 콘솔이 바뀌면 새 토큰이 나옵니다).",
         "input_schema": {
             "type": "object",
-            "properties": {"name": {"type": "string"}, "preview_only": {"type": "boolean"}, "confirmed": {"type": "boolean"}},
+            "properties": {"name": {"type": "string"}, "preview_only": {"type": "boolean"}, "confirm_token": {"type": "string"}},
             "required": ["name"],
         },
     },
@@ -518,7 +519,8 @@ class ToolError(Exception):
 
 
 class NeedConfirm(ToolError):
-    """큰 폭 증가 - 사용자 확인 필요"""
+    """큰 폭 증가 - 사용자 확인 필요. token: 사용자가 본 바뀔 내용의 지문 — 확인할 때 이 값을 같이 보내야 한다(그 사이 콘솔이 바뀌면 지문이 달라져 다시 확인)."""
+    token = None
 
 
 class IncompatibleScene(ToolError):
@@ -531,7 +533,7 @@ WRITE_METHODS = ("set_send", "set_fader", "adjust_fader", "set_mute", "set_low_c
                  "set_effect_param", "set_effect_mix", "set_effect_type", "set_channel_input", "set_output_routing", "undo_routing",
                  "apply_state", "set_channel_name", "apply_setup", "undo_setup", "save_scene", "recall_scene", "voice_eq_preset",
                  "voice_eq_tweak", "set_dyn_raw", "comp_preset", "comp_tweak", "tone_preset", "tone_save", "apply_feedback_notch",
-                 "undo_feedback_notch", "set_dca_assign", "set_output_patch", "save_console_scene", "set_scene_safes",
+                 "undo_feedback_notch", "set_channel_params", "set_dca_assign", "set_output_patch", "save_console_scene", "set_scene_safes",
                  "recall_console_scene", "sends_on_fader")
 
 
@@ -598,6 +600,12 @@ class WingTools:
         except ValueError as e:
             raise ToolError(str(e))
 
+    _reply_num = staticmethod(number_of)      # 쓰기 답에서 '실제 값'을 꺼내는 함수(OpenGate 가 씀)
+
+    def _gate(self, plan=None):
+        """콘솔에 '열기'(뮤트 풀기·센드/메인/DSP 켜기·레벨 올리기)를 쓰는 하나뿐인 관문(safety.OpenGate) — 내리기 확인과 소리 길 의존은 여기서만 판단한다."""
+        return safety.OpenGate(self, plan, err=ToolError)
+
     # -------------------------------------------------- tools
     def list_strips(self, kind):
         out = []
@@ -634,6 +642,7 @@ class WingTools:
         base = f"/ch/{channel}/send/{bus}"
         result = {"채널": channel, "채널이름": self._name("ch", channel),
                   "버스": bus, "버스이름": self._name("bus", bus)}
+        gate = self._gate()
         if level_db is not None:
             cur = self._num(f"{base}/lvl")
             target = self._clamp(level_db)
@@ -641,9 +650,14 @@ class WingTools:
                 raise ToolError(f"센드를 한 번에 {MAX_RAISE_DB:.0f} dB 넘게 올리는 변경입니다 "
                                 f"(현재 {self._db(cur)} → {target} dB). 하울링 위험이 있으니 사용자에게 확인받은 뒤 confirmed=true 로 다시 호출하세요.")
             result["이전_레벨_dB"] = self._db(cur)
-            result["현재_레벨_dB"] = self._db(number_of(self.w.set(f"{base}/lvl", target)))
+            ok, got = gate.lower(f"{base}/lvl", target, exact=True)      # 쓰고 읽어 확인(시간 초과도 미확인 → 재확인). 확인된(마지막) 값을 현재 레벨로 돌려준다
+            result["현재_레벨_dB"] = self._db(got)
+            if not ok:
+                # 쓴 값이 확인되지 않았다: 켜기와 함께면 켜지 않고, 레벨만이어도 오류로 알리고 공유 실패로 기억한다(뒤따르는 켜기 요청이 막힘)
+                raise ToolError(f"센드 레벨을 {target} dB 로 바꿨는데 콘솔이 {self._db(got)} 라고 답해 " + ("센드를 켜지 않았습니다" if on else "바뀌지 않았습니다")
+                                + ". 콘솔 연결을 확인하고 다시 시도하세요.")
         if on is not None:
-            result["켜짐"] = bool(number_of(self.w.set(f"{base}/on", 1 if on else 0)))
+            result["켜짐"] = bool(number_of(gate.set(f"{base}/on", 1 if on else 0)))
         return result
 
     def set_fader(self, kind, index, db, confirmed=False):
@@ -653,7 +667,10 @@ class WingTools:
         if safety.raise_needs_confirm(cur, target) and not confirmed:
             raise ToolError(f"페이더를 한 번에 {MAX_RAISE_DB:.0f} dB 넘게 올리는 변경입니다 "
                             f"(현재 {self._db(cur)} → {target} dB). 사용자에게 확인받은 뒤 confirmed=true 로 다시 호출하세요.")
-        new = number_of(self.w.set(f"{base}/fdr", target))
+        # 쓰고 읽어 확인(양쪽) — 안 먹었으면 오류로 알리고 그 자리를 공유 실패로 기억해 뒤따르는 뮤트 풀기를 막는다(adjust_fader 도 이 함수를 지난다)
+        ok, new = self._gate().lower(f"{base}/fdr", target, exact=True, raise_timeout=True)      # 답 시간 초과는 그대로 던진다(MCP 가 쓰기를 다시 실행하지 않는 규칙, C12)
+        if not ok:
+            raise ToolError(f"{KIND_KO[kind]} {index} 페이더를 {target} dB 로 바꿨는데 콘솔이 {self._db(new)} 라고 답해 바뀌지 않았습니다 — 이 자리를 켜거나 뮤트를 풀지 않습니다. 콘솔 연결을 확인하고 다시 시도하세요.")
         return {"대상": f"{KIND_KO[kind]} {index}", "이름": self._name(kind, index),
                 "이전_dB": self._db(cur), "현재_dB": self._db(new)}
 
@@ -672,7 +689,7 @@ class WingTools:
         base = self._check(kind, index)
         if kind == "main" and muted and not confirmed:
             raise ToolError("메인을 뮤트하면 예배당 전체 소리가 꺼집니다. 사용자에게 확인받은 뒤 confirmed=true 로 다시 호출하세요.")
-        new = number_of(self.w.set(f"{base}/mute", 1 if muted else 0))
+        new = number_of(self._gate().set(f"{base}/mute", 1 if muted else 0))
         return {"대상": f"{KIND_KO[kind]} {index}", "이름": self._name(kind, index), "뮤트": bool(new)}
 
     def set_low_cut(self, channel, on, freq_hz=None):
@@ -681,7 +698,7 @@ class WingTools:
         if freq_hz is not None:
             f = safety.clamp(self._fin(freq_hz, "주파수"), 20.0, 2000.0)
             result["주파수_Hz"] = round(number_of(self.w.set(f"{base}/flt/lcf", f)) or f)
-        result["로우컷"] = bool(number_of(self.w.set(f"{base}/flt/lc", 1 if on else 0)))
+        result["로우컷"] = bool(number_of(self._gate().set(f"{base}/flt/lc", 1 if on else 0)))
         return result
 
     # -------------------------------------------------- 화면용 전체 흐름
@@ -759,13 +776,21 @@ class WingTools:
                 "outputs": routing["by_source"], "outputNodes": routing.get("nodes", {}), "outputRaw": routing.get("raw", {}),
                 "outGroupLabels": {g: l for g, _, l in self.OUT_GROUPS}, "otherOutputs": routing["other"]}
 
-    def _guarded_set(self, address, target, confirmed, what):
+    def _guarded_set(self, address, target, confirmed, what, gate=None, verify_open=False):
+        """레벨 쓰기. verify_open=True 는 '이 쓰기 뒤에 같은 요청이 켜기·뮤트 풀기를 한다'는 뜻 — 쓴 값이 확인되지 않으면 오류(열지 않음)."""
+        gate = gate or self._gate()
         cur = self._num(address)
         target = self._clamp(target)
         if safety.raise_needs_confirm(cur, target) and not confirmed:
             raise NeedConfirm(f"{what}을(를) 한 번에 {MAX_RAISE_DB:.0f} dB 넘게 올립니다 "
                               f"({self._db(cur)} → {round(target, 1)} dB). 하울링 위험이 있습니다.")
-        return self._db(cur), self._db(number_of(self.w.set(address, target)))
+        # 레벨 쓰기는 항상 읽어서 확인한다(켜기와 함께든 슬라이더만이든): 안 먹었으면 오류로 알리고, 그 자리를 공유 실패 기억에 적어
+        # 뒤따르는 '켜기'·뮤트 풀기 요청이 옛 레벨로 열지 못하게 한다. 올리기·사용자가 정한 값이라 목표와 양쪽으로 맞아야 통과.
+        ok, got = gate.lower(address, target, exact=True)
+        if not ok:
+            raise ToolError(f"{what}을(를) {round(target, 1)} dB 로 바꿨는데 콘솔이 {self._db(got)} 라고 답해 바뀌지 않았습니다"
+                            + (" — 켜지 않았습니다" if verify_open else " — 이 자리를 켜거나 뮤트를 풀지 않습니다") + ". 콘솔 연결을 확인하고 다시 시도하세요.")
+        return self._db(cur), self._db(got)
 
     def get_main_mix(self, main):
         self._check("main", main)
@@ -794,13 +819,14 @@ class WingTools:
             raise ToolError("on 또는 level_db 중 하나는 지정해야 합니다.")
         base = f"/ch/{channel}/main/{main}"
         result = {"채널": channel, "채널이름": self._name("ch", channel), "메인": main, "메인이름": self._name("main", main)}
+        gate = self._gate()
         if level_db is not None:
             try:
-                result["이전_레벨_dB"], result["현재_레벨_dB"] = self._guarded_set(f"{base}/lvl", level_db, confirmed, "메인 센드")
+                result["이전_레벨_dB"], result["현재_레벨_dB"] = self._guarded_set(f"{base}/lvl", level_db, confirmed, "메인 센드", gate=gate, verify_open=bool(on))
             except NeedConfirm as e:
                 raise ToolError(f"{e} 사용자에게 확인받은 뒤 confirmed=true 로 다시 호출하세요.")
         if on is not None:
-            result["켜짐"] = bool(number_of(self.w.set(f"{base}/on", 1 if on else 0)))
+            result["켜짐"] = bool(number_of(gate.set(f"{base}/on", 1 if on else 0)))
         return result
 
     def control(self, target: dict, level=None, on=None, confirmed=False):
@@ -810,14 +836,15 @@ class WingTools:
         level: 화면에 보이는 값(dB). main 은 '실제로 들리는 크기'(채널 페이더+센드)로 받아 변환합니다.
         """
         t = target.get("type")
+        gate = self._gate()
         if t == "bus":
             ch, b = int(target["ch"]), int(target["bus"])
             self._check("ch", ch); self._check("bus", b)
             base = f"/ch/{ch}/send/{b}"
             if level is not None:
-                self._guarded_set(f"{base}/lvl", level, confirmed, "모니터 센드")
+                self._guarded_set(f"{base}/lvl", level, confirmed, "모니터 센드", gate=gate, verify_open=bool(on))
             if on is not None:
-                self.w.set(f"{base}/on", 1 if on else 0)
+                gate.set(f"{base}/on", 1 if on else 0)
         elif t == "main":
             ch, m = int(target["ch"]), int(target["main"])
             self._check("ch", ch); self._check("main", m)
@@ -826,14 +853,14 @@ class WingTools:
                 if m == 1:
                     # MAIN 은 채널 페이더 자체를 움직임 (메인 센드는 0 dB 기준)
                     lvl = self._num(f"{base}/lvl") or 0.0
-                    self._guarded_set(f"/ch/{ch}/fdr", float(level) - lvl, confirmed, "채널 페이더")
+                    self._guarded_set(f"/ch/{ch}/fdr", float(level) - lvl, confirmed, "채널 페이더", gate=gate, verify_open=bool(on))
                 else:
                     fdr = self._num(f"/ch/{ch}/fdr")
                     if fdr is None or fdr <= -143.9:
                         raise ToolError("채널 페이더가 내려가 있어(-∞) 이 출력으로 소리가 나가지 않습니다. 먼저 MAIN 에서 채널을 올려 주세요.")
-                    self._guarded_set(f"{base}/lvl", float(level) - fdr, confirmed, "메인 센드")
+                    self._guarded_set(f"{base}/lvl", float(level) - fdr, confirmed, "메인 센드", gate=gate, verify_open=bool(on))
             if on is not None:
-                self.w.set(f"{base}/on", 1 if on else 0)
+                gate.set(f"{base}/on", 1 if on else 0)
         elif t == "mtx":
             src, x = str(target["src"]), int(target["mtx"])
             kind = {"m": "main", "b": "bus"}.get(src[:1])
@@ -843,9 +870,9 @@ class WingTools:
             self._check(kind, idx); self._check("mtx", x)
             base = f"/{kind}/{idx}/send/MX{x}"
             if level is not None:
-                self._guarded_set(f"{base}/lvl", level, confirmed, "매트릭스 센드")
+                self._guarded_set(f"{base}/lvl", level, confirmed, "매트릭스 센드", gate=gate, verify_open=bool(on))
             if on is not None:
-                self.w.set(f"{base}/on", 1 if on else 0)
+                gate.set(f"{base}/on", 1 if on else 0)
         elif t == "master":
             # 버스·메인·매트릭스 자체의 전체 볼륨(페이더)과 뮤트
             kind, idx = str(target.get("kind")), int(target.get("index"))
@@ -853,11 +880,11 @@ class WingTools:
                 raise ToolError("잘못된 대상")
             base = self._check(kind, idx)
             if level is not None:
-                self._guarded_set(f"{base}/fdr", level, confirmed, f"{KIND_KO[kind]} 전체 볼륨")
+                self._guarded_set(f"{base}/fdr", level, confirmed, f"{KIND_KO[kind]} 전체 볼륨", gate=gate, verify_open=bool(on))     # 뮤트를 풀기 전에 내린 값 확인
             if on is not None:
                 if kind == "main" and not on and not confirmed:
                     raise NeedConfirm(f"{self._name(kind, idx) or '메인'}을(를) 뮤트하면 그 출력의 소리가 전부 꺼집니다.")
-                self.w.set(f"{base}/mute", 0 if on else 1)
+                gate.set(f"{base}/mute", 0 if on else 1)
         else:
             raise ToolError("알 수 없는 조절 대상")
         return {"ok": True}
@@ -974,7 +1001,7 @@ class WingTools:
                 # 현재 상태를 읽지 못한 경우(cur is None)에도 확인을 요구한다 — 모르면 위험한 쪽으로 보고 막는다
                 raise NeedConfirm("+48V 팬텀 전원을 바꾸면 스피커에서 '펑' 소리가 날 수 있습니다. 먼저 이 채널을 뮤트하는 것이 안전합니다."
                                   + (" (지금 팬텀 상태를 읽지 못했습니다.)" if cur is None else ""))
-            new = number_of(self.w.set(addr, target))
+            new = number_of(self._gate().set(addr, target))      # 켜기(DSP·로우컷·팬텀)는 관문을 지난다
             return {"설정": param, "주소": addr, "이전": cur, "현재": new}
         target = safety.clamp(self._fin(value, param), lo, hi)
         if max_raise is not None and not confirmed and (cur is None or target - cur > max_raise):
@@ -982,8 +1009,35 @@ class WingTools:
             if cur is None:      # 현재 값을 모르면 큰 변경일 수 있으므로 확인을 요구(읽기 실패 시 열려 버리던 것을 닫음)
                 raise NeedConfirm(f"{what}의 현재 값을 읽지 못했습니다. 확인 후 다시 보내 주세요.")
             raise NeedConfirm(f"{what}을(를) 한 번에 {max_raise:g} dB 넘게 올립니다 ({cur:.1f} → {target:.1f} dB). 하울링·찢어짐 위험이 있습니다.")
-        new = number_of(self.w.set(addr, target))
+        gate = self._gate()
+        if self._is_level_param(param):
+            # 소리 크기에 직접 걸리는 값(보충 게인·EQ 게인·트림·입력 게인)은 쓴 뒤 읽어 확인한다 — 안 먹었으면 성공으로 보고하지 않는다
+            ok, new = gate.lower(addr, target, exact=True)      # 양쪽 확인: 복원·올리기·중립값이 안 먹었는데 성공으로 보고하지 않는다
+            if not ok:
+                raise ToolError(f"{param} 을(를) {target:g} 로 바꿨는데 콘솔이 {None if new is None else round(new, 2)} 라고 답했습니다(확인되지 않음). 콘솔 연결을 확인하세요.")
+        else:
+            new = number_of(gate.set(addr, target, opening=False))
         return {"설정": param, "주소": addr, "이전": None if cur is None else round(cur, 2), "현재": None if new is None else round(new, 2)}
+
+    @staticmethod
+    def _is_level_param(param):
+        return param in ("dyn_gain", "dyn_thr", "trim", "gain") or (param.startswith("eq_") and len(param) == 5 and param[4] == "g")
+
+    def set_channel_params(self, channel, items, confirmed=True):
+        """프리셋·톤·되돌리기가 DSP 를 쓰는 하나뿐인 길. 순서: ① 끄기 ② 값(레벨 값은 쓰고 읽어 확인) ③ 켜기(마지막).
+        값이 안 먹으면 켜기 전에 ToolError 로 멈춘다 — 안 내려간 보충 게인·EQ 게인으로 컴프·EQ 가 켜져 옛 레벨로 소리 나지 않게.
+        items: [(키, 값, ...)]. 돌려주는 값: 쓴 설정 수."""
+        ch = int(channel)
+        self._check("ch", ch)
+        def rank(it):
+            if self._param_spec(ch, it[0])[1] != "b":
+                return 1
+            return 2 if float(it[1]) >= 0.5 else 0
+        n = 0
+        for it in sorted(items, key=rank):           # 정렬은 안정적 — 같은 등급 안에서는 주어진 순서
+            self.set_channel_param(ch, it[0], it[1], confirmed=confirmed)
+            n += 1
+        return n
 
     def list_effects(self):
         """이펙트 랙 16칸: 종류, 섞는 양, 어느 채널·버스에 인서트되어 있는지."""
@@ -1066,7 +1120,7 @@ class WingTools:
             raise ToolError(f"이 이펙트({self._txt(f'/fx/{s}/mdl')})에는 '{param}' 설정이 없습니다. 가능: {', '.join(names)}")
         addr = f"/fx/{s}/{param}"
         before = text_of(self.w.get(addr))
-        after = text_of(self.w.set(addr, self._raw(value, param)))
+        after = text_of(self._gate().set(addr, self._raw(value, param)))
         return {"슬롯": s, "설정": param, "설명": self.FX_LABELS.get(param, param), "이전": before, "현재": after}
 
     def set_effect_mix(self, slot, mix_percent):
@@ -1076,7 +1130,7 @@ class WingTools:
         cur = self._num_opt(f"/fx/{s}/fxmix")
         if cur is None:
             raise ToolError("이 이펙트는 섞는 양을 원격으로 바꿀 수 없습니다.")
-        new = number_of(self.w.set(f"/fx/{s}/fxmix", safety.clamp(self._fin(mix_percent, "섞는 양"), 0.0, 100.0)))
+        new = number_of(self._gate().set(f"/fx/{s}/fxmix", safety.clamp(self._fin(mix_percent, "섞는 양"), 0.0, 100.0)))
         return {"슬롯": s, "종류": self._txt(f"/fx/{s}/mdl"), "이전_%": cur, "현재_%": new}
 
     # -------------------------------------------------- 라우팅 (입력 단자 → 채널, 버스·메인 → 출력 단자)
@@ -1175,10 +1229,24 @@ class WingTools:
         return next((c for g, c, _ in self.OUT_GROUPS if g == grp), None)
 
     def _write_route(self, gaddr, iaddr, grp, num):
-        """grp/in 을 쓰고 다시 읽어 확인. 틀리면 예외."""
-        self.w.set(gaddr, str(grp))
-        if grp != "OFF":
+        """grp/in 을 쓰고 다시 읽어 확인. 틀리면 예외.
+        ★순서: 그룹이 바뀌면 먼저 단자를 끊고(OFF, 읽어 확인) 번호를 쓴 뒤 새 그룹을 연결한다 — 새 그룹+옛 번호 같은 '승인되지 않은 중간 연결'이 한순간도 생기지 않게.
+        그룹이 그대로이고 번호만 바뀌면 번호만 쓴다(옛 연결 → 새 연결, 중간 상태 없음)."""
+        cur = self._txt(gaddr)
+        if grp == "OFF" or cur == grp:
+            if grp == "OFF":
+                self.w.set(gaddr, "OFF")
+            else:
+                self.w.set(iaddr, str(int(num)))
+        else:
+            if cur != "OFF":
+                self.w.set(gaddr, "OFF")
+                if self._txt(gaddr) != "OFF":
+                    raise ToolError("콘솔이 단자 연결 끊기를 받아들이지 않아 새 소스를 연결하지 않았습니다.")
             self.w.set(iaddr, str(int(num)))
+            if (self._txt(iaddr) or "").strip() != str(int(num)):      # 번호가 안 바뀐 채로 연결하면 옛 번호의 새 그룹(승인되지 않은 소스)이 잠깐 들린다 → 끊긴(OFF) 채로 중단
+                raise ToolError("콘솔이 단자 번호 변경을 받아들이지 않아 새 소스를 연결하지 않았습니다(단자는 끊긴 상태).")
+            self.w.set(gaddr, str(grp))
         g2 = self._txt(gaddr)
         i2 = self._txt(iaddr)
         if g2 != grp or (grp != "OFF" and (i2 or "").strip() != str(int(num))):
@@ -1278,6 +1346,12 @@ class WingTools:
             if g.upper() != "OFF":
                 raise ToolError("현재 연결 번호를 콘솔에서 읽지 못해 바꾸지 않았습니다(되돌릴 원래 값을 알 수 없음). 콘솔 연결을 확인하고 다시 시도하세요.")
             n = "1"
+        elif g.upper() != "OFF":
+            # 번호가 숫자이고 그 그룹의 범위 안인지 확인 — 'unavailable' 같은 글자를 '알고 있는 값'으로 보면 되돌리기가 그 값을 못 써서 길이 섞인다
+            # 출력 단자의 'in' 은 소스의 모노 L/R 번호(스테레오 소스 하나 = 2칸: BUS 16개 → 1~32, MAIN 4개 → 1~8, MTX 8개 → 1~16)
+            rng = {**dict(self.IN_GROUPS), **{og: 2 * mx for og, mx in self.OUT_SRC.values()}}.get(g.upper())
+            if not n.isdigit() or int(n) < 1 or (rng is not None and int(n) > rng):
+                raise ToolError(f"현재 연결 번호({n!r})를 알아볼 수 없어 바꾸지 않았습니다(되돌릴 원래 값을 알 수 없음). 콘솔 연결을 확인하고 다시 시도하세요.")
         return g, n
 
     def _rollback_routes(self, items):
@@ -1445,11 +1519,25 @@ class WingTools:
         vals = [a + (b - a) * i / steps for i in range(1, steps)]
         return vals + [to]
 
-    def apply_state(self, values, fade_ms=1000, record=None, confirmed=False):
+    def _confirm_token(self, changes, scene_key=None):
+        """적용 계획 '전체'(씬 id·콘솔·모든 변경: 레벨과 뮤트 풀기·센드 켜기 포함)의 지문 — 사용자가 본 계획과 적용 순간의 계획이 같은지 묶는 데 쓴다.
+        씬을 고치거나 다른 씬·다른 콘솔에 쓰면 지문이 달라져 새 확인을 요구한다."""
+        import hashlib
+        raw = json.dumps([str(scene_key), self.console_id(),
+                          sorted((c["addr"], round(float(c["from"]), 1), round(float(c["to"]), 1)) for c in changes)])
+        return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+    def console_id(self):
+        """이 콘솔을 가리키는 값(기종 + 주소) — 저장해 둔 되돌리기가 다른 콘솔에 쓰이지 않게 묶는 데 쓴다."""
+        return f"{self.family}@{getattr(self.w, 'host', '?')}"
+
+    def apply_state(self, values, fade_ms=1000, record=None, confirmed=False, confirm_token=None, scene_key=None):
         """값 적용. 되돌리기용 이전 값을 돌려줍니다.
         순서: 1) 꺼지는 것(뮤트 켜기·센드 끄기) 2) 내려가는 레벨 3) 켜지는 것(뮤트 풀기·센드 켜기) 4) 올라가는 레벨.
         → 옛 값이 큰 채널은 소리가 나기 전에 먼저 낮아진다(뮤트를 풀 때 +10 dB 가 잠깐 나가던 것 방지).
-        record(undo) 는 첫 쓰기 '전에' 불린다 — 도중에 시간 초과가 나도 되돌리기 값이 남는다."""
+        ★내린 값은 콘솔이 돌려준 값으로 확인한다 — 내려가지 않았으면 그 채널은 뮤트를 풀지도 올리지도 않고 마지막에 오류를 낸다.
+        record(undo) 는 첫 쓰기 '전에' 불린다 — 도중에 시간 초과가 나도 되돌리기 값이 남는다(record 가 실패하면 아무것도 쓰지 않고 중단).
+        confirmed=True 는 확인 없이 통과(되돌리기 전용). 일반 적용은 confirm_token(NeedConfirm.token)이 지금 적용할 계획 전체(scene_key 의 씬·모든 변경)와 같아야 한다."""
         import time as _t
         with safety.WRITE_LOCK():
             unknown = []
@@ -1457,39 +1545,73 @@ class WingTools:
             if unknown:      # 지금 값을 모르는 항목이 있으면 뮤트를 풀거나 올릴 때 얼마나 크게 열릴지 알 수 없다 → 아무것도 쓰지 않고 거부
                 raise ToolError(f"콘솔에서 현재 값을 읽지 못한 항목이 {len(unknown)}개 있어(예: {unknown[0]}) 적용하지 않았습니다. "
                                 f"콘솔 연결을 확인하고 다시 시도하세요. 콘솔은 바뀌지 않았습니다.")
-            big = [c for c in changes if not (c["addr"].endswith("/mute") or c["addr"].endswith("/on"))
-                   and float(c["to"]) > float(c["from"]) and safety.raise_needs_confirm(float(c["from"]), float(c["to"]))]
+            is_sw = lambda c: c["addr"].endswith("/mute") or c["addr"].endswith("/on")      # 주소는 diff_state 가 표준 철자로 맞춰 준 것
+            big = [c for c in changes if not is_sw(c) and float(c["to"]) > float(c["from"])
+                   and safety.raise_needs_confirm(float(c["from"]), float(c["to"]))]
             if big and not confirmed:
-                raise NeedConfirm(f"{len(big)}곳의 레벨을 한 번에 {MAX_RAISE_DB:.0f} dB 넘게 올립니다 (예: {big[0]['text']}). "
-                                  f"하울링 위험이 있습니다. 확인 뒤 다시 적용하세요.")
+                tok = self._confirm_token(changes, scene_key)
+                if confirm_token != tok:      # 확인이 없거나, 확인한 뒤 콘솔이 바뀌어 지금 바뀔 계획이 달라졌다 → 새로 확인
+                    e = NeedConfirm(self._plan_text(changes, big))
+                    e.token = tok
+                    e.plan = [c["text"] for c in changes]      # 토큰이 묶는 계획 전체(화면이 그대로 보여 준다)
+                    raise e
             undo = {c["addr"]: c["from"] for c in changes}
             if record is not None and changes:
                 record(undo)
-            is_sw = lambda c: c["addr"].endswith("/mute") or c["addr"].endswith("/on")
-            switches = [c for c in changes if is_sw(c)]
             levels = [c for c in changes if not is_sw(c)]
+            switches = [c for c in changes if is_sw(c)]
             offs = [c for c in switches if (c["addr"].endswith("/mute") and c["to"]) or (c["addr"].endswith("/on") and not c["to"])]
             ons = [c for c in switches if c not in offs]
             down = [c for c in levels if float(c["to"]) < float(c["from"])]
             up = [c for c in levels if c not in down]
+            gate = self._gate(values)          # 모든 쓰기가 지나가는 관문 — 내리기 확인·소리 길 의존은 여기서만 판단한다
+            not_taken = []                     # 올리기·복원 값이 확인되지 않은 주소
 
-            def fade(group):
+            def fade(group, lowering):
                 steps = max(1, int(fade_ms) // 50) if fade_ms else 1
                 ramps = [self._ramp(c["from"], c["to"], steps) for c in group]
-                for i in range(len(ramps[0]) if ramps else 0):
+                for i in range(max((len(rp) for rp in ramps), default=0)):      # 가장 긴 램프 기준 — 짧은 채널은 끝값을 되풀이
                     for c, rp in zip(group, ramps):
-                        self.w.send(c["addr"], float(rp[min(i, len(rp) - 1)]))
+                        gate.send(c["addr"], float(rp[min(i, len(rp) - 1)]), opening=not lowering)
                     if steps > 1:
                         _t.sleep(fade_ms / 1000 / steps)
-                for c in group:     # 마지막 값 확실히
-                    self.w.set(c["addr"], float(c["to"]))
+                for c in group:     # 마지막 값 확실히(+ 콘솔이 돌려준 값으로 확인: 읽지 못하면 미확인으로 재확인). 올리는 쪽(되돌리기 복원 포함)은 목표와 양쪽으로 맞아야 한다
+                    ok, _g = gate.lower(c["addr"], c["to"], exact=not lowering, opening=not lowering, raise_timeout=not lowering)
+                    if not ok and not lowering:
+                        not_taken.append(c["addr"])
             for c in offs:
-                self.w.set(c["addr"], int(c["to"]))
-            fade(down)
+                gate.set(c["addr"], int(c["to"]))
+            fade(down, lowering=True)
+            if gate.failed:
+                # 열거나 올리는 쓰기를 '하기 전에' 멈춘다 — 내리기가 확인되지 않은 곳이 하나라도 있으면 어떤 열기도 쓰지 않는다(이미 켜져 있는 길을 통해 들리는 경우 포함)
+                raise ToolError("레벨을 내렸는데 콘솔이 그대로라고 답한 곳이 있어 켜거나 뮤트를 풀거나 올리지 않았습니다(켜기 쓰기는 하나도 하지 않음, 내리기까지만 적용됨): "
+                                + ", ".join(sorted(gate.failed.values())) + ". 콘솔 연결을 확인하고 되돌리기를 쓰거나 다시 시도하세요.")
+            hit = sorted({a for c in ons + up for a in gate.blocked(c["addr"])})
+            if hit:      # 이전 요청에서 내리기가 확인되지 않은 곳과 이어진 열기는, 이 요청의 열기를 하나도 쓰기 전에 거부
+                raise ToolError("앞선 요청에서 레벨이 바뀌지 않은 곳(" + ", ".join(hit) + ")과 이어져 있어 켜거나 뮤트를 풀거나 올리지 않았습니다(켜기 쓰기는 하나도 하지 않음). "
+                                "콘솔 연결을 확인하고 그 레벨을 다시 맞춘 뒤 시도하세요.")
             for c in ons:
-                self.w.set(c["addr"], int(c["to"]))
-            fade(up)
+                gate.set(c["addr"], int(c["to"]))
+            fade(up, lowering=False)
+            if not_taken:
+                raise ToolError("올리거나 되돌린 값을 콘솔이 받아들이지 않은 곳이 있습니다: " + ", ".join(sorted(not_taken)) + ". 되돌리기 정보는 남겨 둡니다 — 콘솔 연결을 확인하고 다시 시도하세요.")
             return changes, undo
+
+    @staticmethod
+    def _plan_text(changes, big):
+        """확인창·AI 가 보는 계획 전체 — 큰 상승, 켜기·뮤트 풀기, 그 밖의 모든 변경을 빠짐없이."""
+        sw = lambda c: c["addr"].endswith("/mute") or c["addr"].endswith("/on")
+        opens = [c for c in changes if sw(c) and ((c["addr"].endswith("/mute") and not c["to"]) or (c["addr"].endswith("/on") and c["to"]))]
+        shown = {id(c) for c in big} | {id(c) for c in opens}
+        rest = [c for c in changes if id(c) not in shown]
+        parts = [f"적용할 계획 전체 {len(changes)}곳."]
+        if big:
+            parts.append(f"레벨을 한 번에 {MAX_RAISE_DB:.0f} dB 넘게 올리는 곳 {len(big)}곳(하울링 위험): " + " / ".join(c["text"] for c in big) + ".")
+        if opens:
+            parts.append(f"뮤트를 풀거나 켜는 곳 {len(opens)}곳: " + " / ".join(c["text"] for c in opens) + ".")
+        if rest:
+            parts.append(f"그 밖의 변경 {len(rest)}곳: " + " / ".join(c["text"] for c in rest) + ".")
+        return " ".join(parts) + " 확인 뒤 다시 적용하세요."
 
     # AI 도구: 예배 순서
     def list_scenes(self):
@@ -1497,7 +1619,10 @@ class WingTools:
         out = []
         for s in STORE.scenes:
             try:
-                n_diff = len(self.diff_state(s.get("values", {})))
+                unk = []
+                n_diff = len(self.diff_state(s.get("values", {}), unknown=unk))
+                if unk:       # 읽지 못한 주소가 있으면 '같음'이라고 말하지 않는다
+                    n_diff = f"읽지 못한 항목 {len(unk)}개 — 비교 불가"
             except IncompatibleScene:
                 n_diff = "이 콘솔에서는 쓸 수 없음(다른 기종용)"
             out.append({"이름": s["name"], "담은_것": [SCOPE_LABELS[k] for k, v in s.get("scope", {}).items() if v],
@@ -1723,18 +1848,31 @@ class WingTools:
         s = STORE.upsert(name, self.capture_state(scope), scope, lineup=lineup)
         return {"저장됨": s["name"], "항목_수": len(s["values"])}
 
-    def recall_scene(self, name, preview_only=False, confirmed=False):
+    def recall_scene(self, name, preview_only=False, confirm_token=None):
         from scenes import STORE
         s = STORE.find(name)
         if not s:
             raise ToolError(f"'{name}' 예배 순서가 없습니다. list_scenes 로 이름을 확인하세요.")
         if preview_only:
-            d = self.diff_state(s["values"])
-            return {"순서": s["name"], "바뀔_항목": [c["text"] for c in d][:40], "바뀔_항목_수": len(d)}
+            unk = []
+            d = self.diff_state(s["values"], unknown=unk)
+            r = {"순서": s["name"], "바뀔_항목": [c["text"] for c in d][:40], "바뀔_항목_수": len(d)}
+            if unk:
+                r["읽지_못한_항목_수"] = len(unk)
+                r["주의"] = "콘솔이 현재 값을 알려 주지 않은 항목이 있어 비교하지 못했습니다. 이 상태로는 적용되지 않습니다."
+            return r
         with safety.WRITE_LOCK():
-            def record(undo):      # 쓰기 전에 되돌리기 값부터 남긴다(도중에 실패해도 되돌릴 수 있게)
-                STORE.last_undo = {"scene": s["name"], "values": undo, "at": __import__("time").strftime("%H:%M:%S")}
-            changes, undo = self.apply_state(s["values"], record=record, confirmed=confirmed)
+            def record(undo):      # 쓰기 전에 되돌리기 값부터 남긴다(도중에 실패해도 되돌릴 수 있게; 못 남기면 아무것도 쓰지 않고 멈춤)
+                try:
+                    STORE.last_undo = {"scene": s["name"], "values": undo, "at": __import__("time").strftime("%H:%M:%S"), "console": self.console_id()}
+                except ValueError as e:
+                    raise ToolError(str(e))
+            try:
+                changes, undo = self.apply_state(s["values"], record=record, confirm_token=confirm_token, scene_key=s["id"])
+            except NeedConfirm as e:       # AI 도구에는 토큰을 메시지로 알려 준다(화면은 응답의 confirmToken 필드를 씀)
+                e2 = NeedConfirm(f"{e} (확인하려면 confirm_token=\"{e.token}\" 를 붙여 다시 호출)")
+                e2.token = e.token
+                raise e2
             STORE.active_id = s["id"]
         return {"적용됨": s["name"], "바뀐_항목": [c["text"] for c in changes][:40], "바뀐_항목_수": len(changes),
                 "되돌리기": "되돌리기 값은 scenes 파일 옆에 저장되어, 화면의 되돌리기 버튼으로도 이전 상태로 돌아갈 수 있습니다(가장 최근 적용 1건)."}
@@ -1807,7 +1945,7 @@ class WingTools:
         if param not in names:
             raise ToolError(f"이 컴프에는 '{param}' 값이 없습니다. 고를 수 있는 것: {', '.join(sorted(names))}")
         cur = self._num_opt(f"/ch/{ch}/dyn/{param}")
-        new = number_of(self.w.set(f"/ch/{ch}/dyn/{param}", self._raw(value, param)))
+        new = number_of(self._gate().set(f"/ch/{ch}/dyn/{param}", self._raw(value, param)))      # 'on' 같은 켜기 값이면 관문이 막는다
         return {"채널": ch, "설정": param, "이전": cur, "현재": new}
 
     def comp_preset(self, channel, preset, preview_only=False):
@@ -1968,14 +2106,18 @@ class WingTools:
         if band is None:
             raise ToolError(f"메인 EQ {self.EQ_BANDS}개 밴드가 모두 쓰이고 있어 노치를 걸 자리가 없습니다. 콘솔에서 안 쓰는 밴드를 비워 주세요.")
         eq_was_on = bool(number_of(self.w.get("/main/1/eq/on")))
+        self._fb_undo = {"band": band, "prev": prev, "eq_was_on": eq_was_on, "hz": f}      # 쓰기 전에 되돌리기 정보부터(도중에 멈춰도 되돌릴 수 있게)
+        gate = self._gate()
         self._set_band_type(band, None)
-        self.w.set(f"/main/1/eq/{band}f", f)
-        self.w.set(f"/main/1/eq/{band}q", 8.0)
-        self.w.set(f"/main/1/eq/{band}g", -cut)
+        gate.set(f"/main/1/eq/{band}f", f, opening=False)
+        gate.set(f"/main/1/eq/{band}q", 8.0, opening=False)
+        ok, got = gate.lower(f"/main/1/eq/{band}g", -cut)          # 깎는 값을 쓰고 읽어 확인
+        if not ok:
+            raise ToolError(f"노치 게인을 {-cut:g} dB 로 썼는데 콘솔이 {None if got is None else round(got, 1)} dB 라고 답해(확인되지 않음) 메인 EQ 를 켜지 않았습니다. "
+                            "콘솔 연결을 확인하고 필요하면 undo_feedback_notch 로 되돌리세요.")
         if not eq_was_on:
-            self.w.set("/main/1/eq/on", 1)
-        self._fb_undo = {"band": band, "prev": prev, "eq_was_on": eq_was_on, "hz": f}
-        return {"걸었음": {"밴드": band, "Hz": round(number_of(self.w.get(f"/main/1/eq/{band}f"))), "깎음_dB": -cut},
+            gate.set("/main/1/eq/on", 1)          # 켜기는 마지막(깎는 값이 확인된 뒤)
+        return {"걸었음": {"밴드": band, "Hz": round(number_of(self.w.get(f"/main/1/eq/{band}f"))), "깎음_dB": round(got, 1)},
                 "메인EQ": "켜짐", "안내": "계속 나면 같은 주파수를 한 번 더 깎거나 마이크 위치·볼륨을 줄이세요. 되돌리려면 undo_feedback_notch."}
 
     def undo_feedback_notch(self):
@@ -1983,13 +2125,16 @@ class WingTools:
         if not u:
             raise ToolError("되돌릴 하울링 노치가 없습니다.")
         b, p = u["band"], u["prev"]
-        self.w.set(f"/main/1/eq/{b}g", p["g"])
-        self.w.set(f"/main/1/eq/{b}f", p["f"])
-        self.w.set(f"/main/1/eq/{b}q", p["q"])
+        gate = self._gate()
+        if not u["eq_was_on"]:
+            gate.set("/main/1/eq/on", 0)      # 원래 바이패스였으면 EQ 부터 끈다 — 깎은 값을 먼저 풀면 켜진 EQ 에 중간 모양이 걸린다
+        ok, got = gate.lower(f"/main/1/eq/{b}g", p["g"], exact=True)      # 복원은 양쪽으로 확인(깎은 채 남았는데 성공으로 보고하지 않음)
+        gate.set(f"/main/1/eq/{b}f", p["f"], opening=False)
+        gate.set(f"/main/1/eq/{b}q", p["q"], opening=False)
         if p["type"] is not None:
             self._set_band_type(b, p["type"])
-        if not u["eq_was_on"]:
-            self.w.set("/main/1/eq/on", 0)
+        if not ok:
+            raise ToolError(f"노치 밴드 게인을 원래 값({p['g']})으로 되돌렸는데 콘솔이 {None if got is None else round(got, 1)} 라고 답했습니다(확인되지 않음). 되돌리기 정보는 남겨 둡니다.")
         self._fb_undo = None
         return {"되돌림": {"밴드": b, "Hz": u["hz"]}}
 

@@ -84,11 +84,13 @@ def tweak(tools, ch, kind, record=None):
     _need_comp(tools, ch)
     get = lambda k: tools._num_opt(tools._param_spec(ch, k)[0])
     before, done = {}, []
-    if record is not None:
-        record(before)
+    queue = []                     # 쓸 것을 모았다가 한꺼번에 — 컴프 켜기는 값이 확인된 뒤 마지막에(set_channel_params 가 순서를 지킨다)
+
+    def write(key, val):
+        queue.append((key, val))
     if not get("dyn_on"):
         before["dyn_on"] = 0
-        tools.set_channel_param(ch, "dyn_on", 1, confirmed=True)
+        write("dyn_on", 1)
         done.append("컴프 켜기")
     changes = []
     if "thr" in t:
@@ -111,7 +113,11 @@ def tweak(tools, ch, kind, record=None):
         new = round(fn(float(cur)), 1)
         before[key] = cur
         if abs(new - float(cur)) > 0.05:
-            tools.set_channel_param(ch, key, new, confirmed=True)
+            write(key, new)
             done.append(f"{name} {float(cur):g} → {new:g}")
+    if queue:
+        if record is not None:
+            record(before)         # 첫 쓰기 '직전'에 되돌리기 값을 올린다(아무것도 안 쓰면 올리지 않음)
+        tools.set_channel_params(ch, queue, confirmed=True)
     say = t["say"] + (" — " + ", ".join(done) if done else " — 이미 한계라 바뀐 것이 없어요")
     return {"channel": ch, "name": tools._name("ch", ch), "say": say, "undo": before}

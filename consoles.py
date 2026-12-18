@@ -256,31 +256,50 @@ class X32Tools(WingTools):
         except ValueError as e:
             raise ToolError(str(e))
         old, oldpos = self._out_state(group, n)
-        if old is None:
-            raise ToolError("이 출력 단자를 읽지 못했습니다.")
+        if old is None or oldpos is None:
+            # 지금 연결(소스)뿐 아니라 탭 위치도 알아야 한다 — 모르는 값은 '선택'이 아니라 '알 수 없음': 첫 쓰기 전에 멈춘다(실패 때 되돌릴 원래 값을 모르게 되므로)
+            raise ToolError("이 출력 단자의 지금 연결" + ("" if old is None else "(탭 위치)") + "을 콘솔에서 읽지 못해 바꾸지 않았습니다(되돌릴 원래 값을 알 수 없음). 콘솔 연결을 확인하고 다시 시도하세요.")
         oldname, newname = x32_fx.OUT_SRC[old], x32_fx.OUT_SRC[new]
         if not confirmed:
             raise ToolError(f"{label} {n}번 출력을 {oldname} → {newname} 로 바꿉니다. 이 단자에 연결된 스피커·모니터 소리가 바로 달라지거나 끊깁니다. "
                             "사용자에게 확인을 받은 뒤 confirmed=true 로 다시 호출하세요. 직전 상태는 undo_routing 으로 되돌릴 수 있습니다.")
         self._out_undo = (group, n, old, oldpos)
         base = f"/outputs/{group}/{n:02d}"
-        self.w.raw_set(base + "/src", new)
-        if newpos is not None:
-            self.w.raw_set(base + "/pos", newpos)
-        time.sleep(0.05)
-        src, pos = self._out_state(group, n)
+        try:
+            self.w.raw_set(base + "/src", new)
+            if newpos is not None:
+                self.w.raw_set(base + "/pos", newpos)
+            time.sleep(0.05)
+            src, pos = self._out_state(group, n)
+            if src != new or (newpos is not None and pos != newpos):
+                raise ToolError(f"콘솔이 출력 연결 변경을 받아들이지 않았습니다(읽은 값: {x32_fx.OUT_SRC[src] if src is not None and 0 <= src < len(x32_fx.OUT_SRC) else src}).")
+        except (ToolError, TimeoutError):
+            if self._restore_out(group, n, old, oldpos):     # 지금 쓰던 단자를 원래대로(돌리지 못하면 되돌리기 정보를 남겨 undo_routing 으로 다시 시도)
+                self._out_undo = None
+            raise
         return {"단자": f"{label} {n}", "이전": oldname, "현재": x32_fx.OUT_SRC[src] if src is not None else "?",
                 "위치": x32_fx.OUT_POS[pos] if pos is not None and 0 <= pos < 9 else None}
+
+    def _restore_out(self, group, n, old, oldpos):
+        """출력 단자를 old(·oldpos) 로 쓰고 다시 읽어 확인. 확인되면 True."""
+        base = f"/outputs/{group}/{n:02d}"
+        try:
+            self.w.raw_set(base + "/src", old)
+            if oldpos is not None:
+                self.w.raw_set(base + "/pos", oldpos)
+            time.sleep(0.05)
+            src, pos = self._out_state(group, n)
+            return src == old and pos == oldpos          # 소스와 탭 위치가 둘 다 원래대로 읽혀야 원복된 것
+        except (ToolError, TimeoutError):
+            return False
 
     def undo_routing(self):
         u = getattr(self, "_out_undo", None)
         if not u:
             raise ToolError("되돌릴 라우팅 변경이 없습니다.")
         group, n, old, oldpos = u
-        base = f"/outputs/{group}/{n:02d}"
-        self.w.raw_set(base + "/src", old)
-        if oldpos is not None:
-            self.w.raw_set(base + "/pos", oldpos)
+        if not self._restore_out(group, n, old, oldpos):
+            raise ToolError("콘솔이 원래 연결로 돌아갔다고 확인해 주지 않아 되돌리기를 끝내지 못했습니다(되돌리기 정보는 남아 있습니다). 콘솔 ROUTING 화면을 확인하고 다시 시도하세요.")
         self._out_undo = None
         return {"되돌림": f"{x32_fx.OUT_GROUPS[group][1]} {n}번 → {x32_fx.OUT_SRC[old]}"}
 

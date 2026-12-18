@@ -97,15 +97,44 @@ class SceneStore:
 
     @last_undo.setter
     def last_undo(self, value):
+        """새 되돌리기 값을 저장하지 못하면 UndoNotSaved — 메모리 값도 바꾸지 않는다(호출한 쪽이 콘솔을 바꾸기 전에 멈춘다).
+        지우기(None)가 안 되면 빈 표시를 덮어써 다른 프로세스가 낡은 값을 쓰지 못하게 하고, 그것도 안 되면 경고를 남긴다."""
         with self.lock:
-            self._undo = value
-            try:
-                if value is None:
+            if value is None:
+                try:
                     self._undo_path.unlink(missing_ok=True)
-                else:
+                except OSError:
+                    try:
+                        safety.atomic_write_text(self._undo_path, "null")
+                    except OSError:
+                        safety.warn(f"{self._undo_path.name} 을(를) 지우지 못했습니다 — 다른 프로그램이 이미 쓴 되돌리기를 다시 보여 줄 수 있으니 이 파일을 직접 지워 주세요.")
+                self._undo = None
+            else:
+                try:
                     safety.atomic_write_text(self._undo_path, json.dumps(value, ensure_ascii=False))
+                except OSError as e:
+                    raise safety.UndoNotSaved(f"되돌리기 값을 저장하지 못해({type(e).__name__}) 콘솔을 바꾸지 않았습니다. 디스크 공간·권한을 확인한 뒤 다시 시도하세요.")
+                self._undo = value
+            try:
+                st = self._undo_path.stat()
+                self._undo_sig = (st.st_mtime_ns, st.st_size)
             except OSError:
-                pass                            # 파일로 못 남겨도 이 프로세스 안에서는 동작
+                self._undo_sig = None
+
+    def retire_undo(self):
+        """저장된 되돌리기를 '쓴 것'으로 폐기한다 — 파일 삭제, 안 되면 빈 표시 덮어쓰기. 둘 다 안 되면 UndoNotRetired:
+        폐기하지 못하는 되돌리기를 적용하면 나중에 다른 프로그램이 같은 값을 다시 적용해 그 사이 바뀐 페이더를 되올릴 수 있으므로,
+        호출한 쪽은 콘솔을 바꾸기 전에 이 호출이 성공해야 한다(실패하면 적용하지 않는다)."""
+        with self.lock:
+            try:
+                self._undo_path.unlink(missing_ok=True)
+            except OSError:
+                try:
+                    safety.atomic_write_text(self._undo_path, "null")
+                except OSError as e:
+                    raise safety.UndoNotRetired(f"저장된 되돌리기를 폐기하지 못해({type(e).__name__}) 적용하지 않았습니다 — 같은 값이 나중에 다시 적용될 수 있어서입니다. "
+                                                f"{self._undo_path.name} 파일의 권한·디스크를 확인하거나 직접 지운 뒤 다시 시도하세요. 콘솔은 바뀌지 않았습니다.")
+            self._undo = None
             try:
                 st = self._undo_path.stat()
                 self._undo_sig = (st.st_mtime_ns, st.st_size)
@@ -129,7 +158,11 @@ class SceneStore:
         """읽기→고치기→쓰기를 한 덩어리로: 스레드 잠금 + 다른 프로세스와의 파일 잠금, 시작할 때 최신 파일을 다시 읽는다."""
         with self.lock, safety.file_lock(self.path.with_suffix(".lock")):
             self._load()
-            yield
+            try:
+                yield
+            except BaseException:
+                self._load()        # 저장이 거부·실패했으면 메모리에서 고친 것(저장 안 된 새 씬 등)을 버리고 디스크 내용으로 되돌린다
+                raise
 
     def _write(self):
         safety.atomic_write_text(self.path, json.dumps({"scenes": self._scenes}, ensure_ascii=False, indent=1))

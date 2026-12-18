@@ -579,7 +579,10 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                     return hit[1]
                 gen = state.get("diff_gen", 0)          # 계산을 시작할 때의 '세대' — 그 사이 콘솔을 바꾸는 요청이 있었으면 저장하지 않는다
                 try:
-                    diff = len(assistant.tools.diff_state(s.get("values", {})))
+                    unk = []
+                    diff = len(assistant.tools.diff_state(s.get("values", {}), unknown=unk))
+                    if unk:                             # 읽지 못한 주소가 있으면 '지금 상태와 같음'이라고 하지 않는다
+                        diff = "unknown"
                 except TimeoutError:
                     diff = None
                 except IncompatibleScene:               # 다른 기종용 씬 — 목록에는 두고 '쓸 수 없음'으로 표시(목록 전체가 실패하지 않게)
@@ -598,9 +601,13 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
             for s in STORE.scenes:
                 diff = self._scene_diff(s) if assistant.tools is not None else None
                 bad = diff == "incompatible"
+                unk = diff == "unknown"
                 out.append({"id": s["id"], "name": s["name"], "color": s.get("color"), "scope": s.get("scope", {}),
-                            "count": len(s.get("values", {})), "diff": None if bad else diff, "incompatible": bad, "updated": s.get("updated"), "lineup": s.get("lineup", "")})
+                            "count": len(s.get("values", {})), "diff": None if (bad or unk) else diff, "incompatible": bad, "unknown": unk, "updated": s.get("updated"), "lineup": s.get("lineup", "")})
+            t = assistant.tools
             undo = STORE.last_undo
+            if undo and (t is None or undo.get("console") != t.console_id()):
+                undo = None                # 다른 콘솔(또는 콘솔 정보 없는 옛 기록)에서 만든 되돌리기는 보여 주지도 쓰지도 않는다
             self._json({"scenes": out, "active": STORE.active_id, "scopeLabels": SCOPE_LABELS, "scopeDefault": SCOPE_DEFAULT,
                         "undo": {"scene": undo["scene"], "at": undo["at"], "count": len(undo["values"])} if undo else None})
 
@@ -621,8 +628,9 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 if action in ("preview", "compare", "apply", "delete", "rename", "move", "lineup") and s is None:
                     raise KeyError("없는 예배 순서입니다.")
                 if action == "preview":
-                    d = t.diff_state(s["values"])
-                    return self._json({"name": s["name"], "changes": [c["text"] for c in d]})
+                    unk = []
+                    d = t.diff_state(s["values"], unknown=unk)
+                    return self._json({"name": s["name"], "changes": [c["text"] for c in d], "unknown": len(unk)})    # unknown: 콘솔이 현재 값을 알려 주지 않아 비교하지 못한 항목 수
                 if action == "compare":
                     r = t.compare_scene(s["id"], float(data.get("tol", 1.0)))
                     return self._json(r)
@@ -630,8 +638,9 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                     fade = 1000 if data.get("smooth", True) else 0
                     with safety.WRITE_LOCK():        # 적용 + 되돌리기·현재 씬 기록을 한 덩어리로(동시에 두 씬을 불러도 기록이 어긋나지 않게)
                         def record(undo):            # 첫 쓰기 '전에' 되돌리기 값 저장 — 도중에 시간 초과가 나도 되돌릴 수 있음
-                            STORE.last_undo = {"scene": s["name"], "values": undo, "at": time.strftime("%H:%M:%S")}
-                        changes, undo = t.apply_state(s["values"], fade, record=record, confirmed=_flag(data.get("confirmed")))
+                            STORE.last_undo = {"scene": s["name"], "values": undo, "at": time.strftime("%H:%M:%S"), "console": t.console_id()}
+                        tok = data.get("confirmToken")
+                        changes, undo = t.apply_state(s["values"], fade, record=record, confirm_token=tok if isinstance(tok, str) else None, scene_key=s["id"])
                         STORE.active_id = s["id"]
                     return self._json({"ok": True, "changed": len(changes)})
                 if action == "undo":
@@ -639,8 +648,18 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                         u = STORE.last_undo
                         if not u:
                             raise KeyError("되돌릴 것이 없습니다.")
-                        t.apply_state(u["values"], 1000, confirmed=True)     # 이전 상태로 돌아가는 것이라 올림 확인은 건너뜀
-                        STORE.last_undo = None
+                        if u.get("console") != t.console_id():      # 다른 콘솔·옛 기록의 값을 지금 콘솔에 쓰지 않는다
+                            safety.warn("저장돼 있는 씬 되돌리기는 다른 콘솔에서 만든 것이라 쓰지 않았습니다.")
+                            raise ToolError("저장돼 있는 되돌리기는 지금 연결된 콘솔이 아닌 다른 콘솔(또는 옛 기록)의 것이라 쓰지 않았습니다.")
+                        STORE.retire_undo()          # 콘솔을 바꾸기 '전에' 폐기 — 폐기하지 못하면 UndoNotRetired(400)로 멈춘다(같은 값이 나중에 다시 적용돼 그 사이 바뀐 페이더를 되올리지 않게)
+                        try:
+                            t.apply_state(u["values"], 1000, confirmed=True)     # 이전 상태로 돌아가는 것이라 올림 확인은 건너뜀
+                        except BaseException:
+                            try:
+                                STORE.last_undo = u      # 적용이 도중에 실패 — 되돌리기 값을 다시 남겨 다시 시도할 수 있게
+                            except ValueError:
+                                safety.warn("되돌리기 적용이 실패했고 값을 다시 저장하지도 못했습니다 — 콘솔 상태를 확인하세요.")
+                            raise
                         STORE.active_id = None
                     return self._json({"ok": True, "scene": u["scene"]})
                 if action == "delete":
@@ -654,8 +673,8 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 else:
                     return self._json({"error": "알 수 없는 요청"}, 404)
                 return self._json({"ok": True})
-            except NeedConfirm as e:             # ToolError 의 하위라서 먼저 잡는다 → 409(화면이 확인을 받고 confirmed:true 로 다시 보냄)
-                return self._json({"error": str(e), "needConfirm": True}, 409)
+            except NeedConfirm as e:             # ToolError 의 하위라서 먼저 잡는다 → 409(화면이 확인을 받고 confirmToken 을 붙여 다시 보냄)
+                return self._json({"error": str(e), "needConfirm": True, "confirmToken": e.token, "plan": getattr(e, "plan", None)}, 409)
             except (ValueError, KeyError, ToolError) as e:
                 return self._json({"error": str(e).strip("'\"")}, 400)
             except TimeoutError as e:
@@ -1130,8 +1149,9 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                         if "church" in parts:
                             fields.update(church_name=str(b.get("church_name", ""))[:40], church_notes=str(b.get("church_notes", ""))[:4000])
                         if "scenes" in parts and isinstance(b.get("scenes"), list):
-                            lim = getattr(assistant.tools, "LIMITS", None)
-                            clean = safety.clean_scenes(b["scenes"], lim)      # 가져온 씬 검사(주소 허용 목록·범위·id·색)
+                            # 가져온 씬 검사(주소 허용 목록·형식·id·색). 번호 범위는 가장 큰 기종 기준 — 다른 기종 씬도 그대로 보관하고
+                            # 목록에는 '다른 기종용'으로 표시한다(내가 내보낸 백업을 통째로 다시 가져올 수 있게; 적용할 때 다시 걸러진다)
+                            clean = safety.clean_scenes(b["scenes"], None)
                             with STORE.transaction():
                                 STORE.scenes = clean
                                 STORE.active_id = None

@@ -3,6 +3,8 @@ config.json
 scenes.json
 speakers.json
 tones.json
+scenes.undo.json
+*.bad-*
 manuals/
 *.tmp
 

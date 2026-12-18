@@ -9,6 +9,7 @@
 
 import math
 import re
+import time
 
 MAX_RAISE_DB = 10.0        # 한 번에 이보다 크게 올리려면 사용자 확인 필요
 SILENCE_DB = -143.9        # 이하는 '완전히 꺼짐(-∞)'으로 봄
@@ -69,6 +70,72 @@ def check_addr(addr):
     return addr
 
 
+# ---------------------------------------------------------------- 주소 정규화(주소를 비교·저장·묶는 모든 곳이 쓰는 하나뿐인 함수)
+_FIXED_ROOTS = ("ch", "aux", "auxin", "bus", "main", "mtx", "dca")
+_ALIASES = [      # (X32 원래 철자, WING 철자 — 같은 물리 주소를 가리킴, 값이 뒤집히는가)
+    (re.compile(r"^/auxin/(\d+)(/.*)?$"), lambda m: f"/aux/{m[1]}{m[2] or ''}", False),
+    (re.compile(r"^/(ch|aux)/(\d+)/mix/(\d+)/on$"), lambda m: f"/{m[1]}/{m[2]}/send/{m[3]}/on", False),
+    (re.compile(r"^/(ch|aux)/(\d+)/mix/(\d+)/level$"), lambda m: f"/{m[1]}/{m[2]}/send/{m[3]}/lvl", False),
+    (re.compile(r"^/(ch|aux)/(\d+)/mix/fader$"), lambda m: f"/{m[1]}/{m[2]}/fdr", False),
+    (re.compile(r"^/(ch|aux)/(\d+)/mix/on$"), lambda m: f"/{m[1]}/{m[2]}/mute", True),        # X32 의 mix/on 은 '켜짐' — 뮤트와 값이 반대
+    (re.compile(r"^/(ch|aux)/(\d+)/mix/st$"), lambda m: f"/{m[1]}/{m[2]}/main/1/on", False),
+    (re.compile(r"^/(ch|aux)/(\d+)/mix/mono$"), lambda m: f"/{m[1]}/{m[2]}/main/2/on", False),
+    (re.compile(r"^/(ch|aux)/(\d+)/mix/mlevel$"), lambda m: f"/{m[1]}/{m[2]}/main/2/lvl", False),
+    (re.compile(r"^/(bus|mtx)/(\d+)/mix/fader$"), lambda m: f"/{m[1]}/{m[2]}/fdr", False),
+    (re.compile(r"^/(bus|mtx)/(\d+)/mix/on$"), lambda m: f"/{m[1]}/{m[2]}/mute", True),
+    (re.compile(r"^/main/st/mix/fader$"), lambda m: "/main/1/fdr", False),
+    (re.compile(r"^/main/m/mix/fader$"), lambda m: "/main/2/fdr", False),
+    (re.compile(r"^/main/st/mix/on$"), lambda m: "/main/1/mute", True),
+    (re.compile(r"^/main/m/mix/on$"), lambda m: "/main/2/mute", True),
+]
+
+
+def _canon(addr):
+    s = re.sub(r"/{2,}", "/", str(addr).strip()).rstrip("/") or "/"
+    parts = s.split("/")
+    fixed = len(parts) > 1 and parts[1].lower() in _FIXED_ROOTS
+    out = []
+    for p in parts:
+        if p.isdigit():
+            p = str(int(p))                 # 앞의 0 제거: '01' → '1'
+        elif fixed:
+            p = p.lower()
+            if re.fullmatch(r"mx\d+", p):
+                p = "MX" + str(int(p[2:]))   # 매트릭스 센드는 MX1 꼴로 통일
+        out.append(p)
+    s = "/".join(out)
+    inv = False
+    for _ in range(3):                      # auxin → aux 처럼 철자 바꿈이 겹칠 수 있어 더 안 바뀔 때까지
+        for rx, fn, flip in _ALIASES:
+            m = rx.match(s)
+            if m:
+                s, inv = fn(m), inv != flip
+                break
+        else:
+            break
+    return s, inv
+
+
+def canon_addr(addr):
+    """콘솔 주소의 표준 철자: 연속·끝 슬래시 정리, 번호의 앞자리 0 제거, 채널·버스·메인·매트릭스·DCA·AUX 철자 소문자 통일,
+    X32 원래 철자(/ch/01/mix/02/on·mix/fader·mix/st …)를 WING 철자로. 주소를 비교하거나 계획·되돌리기·확인 토큰·의존 표에 담는 곳은 전부 이것을 쓴다."""
+    return _canon(addr)[0]
+
+
+def native_valued(addr):
+    """X32 원래 철자 중 값이 '정규화 0~1'로 오는 것(mix/fader·mix/level·mix/mlevel). 씬의 값은 dB 라서 단위를 알 수 없는 이런 철자는 받지 않는다."""
+    s, _ = _canon(addr)
+    if not s.endswith(("/fdr", "/lvl")):
+        return False
+    raw = re.sub(r"/{2,}", "/", str(addr).strip()).rstrip("/").lower()
+    return bool(re.search(r"/mix/(\d+/)?(fader|level|mlevel)$", raw))
+
+
+def addr_inverted(addr):
+    """X32 의 mix/on 처럼 표준 철자와 값이 반대인 철자인가(표준 철자는 뮤트)."""
+    return _canon(addr)[1]
+
+
 _SCENE_ADDRS = [
     (re.compile(r"^/ch/(\d{1,2})/(mute|fdr)$"), "ch", None),
     (re.compile(r"^/ch/(\d{1,2})/send/(\d{1,2})/(on|lvl)$"), "ch", "bus"),
@@ -86,7 +153,12 @@ def clean_scene_values(values, limits=None):
     if len(values) > 5000:
         raise ValueError("씬 항목이 너무 많습니다.")
     out = {}
-    for addr, v in values.items():
+    for addr0, v in values.items():
+        if addr_inverted(addr0):
+            raise ValueError(f"씬에 담을 수 없는 주소입니다(값이 반대인 철자): {str(addr0)[:60]}")
+        if native_valued(addr0):      # X32 원래 철자의 레벨은 0~1 정규화 값 — 씬은 dB 라서 단위를 모르는 채 받으면 뜻이 바뀐다(0.25 가 -30 dB 인데 +0.25 dB 가 됨)
+            raise ValueError(f"씬에 담을 수 없는 주소입니다(X32 원래 철자의 레벨은 단위가 달라 dB 철자 /ch/N/fdr 등으로 써야 함): {str(addr0)[:60]}")
+        addr = canon_addr(addr0)             # 같은 물리 주소의 다른 철자('/ch/01/send/02/on' 등)는 표준 철자 하나로
         for rx, k1, k2 in _SCENE_ADDRS:
             m = rx.match(str(addr))
             if not m:
@@ -103,12 +175,14 @@ def clean_scene_values(values, limits=None):
                 x = finite(v, addr)
                 if x not in (0.0, 1.0):
                     raise ValueError(f"뮤트·켜짐 값은 0 또는 1 이어야 합니다: {addr}")
-                out[addr] = int(x)
+                x = int(x)
             else:
                 x = finite(v, addr)
                 if not LEVEL_MIN <= x <= LEVEL_MAX:      # 씬 값은 자르지 않고 거부(범위 밖 값이 +10 dB 로 둔갑하지 않게)
                     raise ValueError(f"레벨이 범위(-144~+10 dB) 밖입니다: {addr}")
-                out[addr] = x
+            if addr in out and out[addr] != x:
+                raise ValueError(f"같은 주소가 다른 철자로 서로 다른 값을 담고 있습니다: {addr}")
+            out[addr] = x
             break
         else:
             raise ValueError(f"씬에 담을 수 없는 주소입니다: {str(addr)[:60]}")
@@ -375,6 +449,27 @@ class SaveBlocked(ValueError):
     """원본을 따로 보관하지 못해 저장을 거부한다(ValueError 의 하위 — 화면은 읽을 수 있는 오류로 보여 준다)."""
 
 
+def _key(path):
+    """BLOCKED 의 열쇠 — 상대·절대 경로, 심링크가 달라도 같은 파일이면 같은 열쇠."""
+    try:
+        return str(Path(path).resolve())
+    except (OSError, RuntimeError):
+        return str(Path(path).absolute())
+
+
+class UndoNotSaved(SaveBlocked):
+    """되돌리기 값을 저장하지 못했다 — 콘솔을 바꾸기 전에 적용을 멈춘다(복구 수단 없이 바꾸지 않는다)."""
+
+
+class UndoNotRetired(SaveBlocked):
+    """쓴 되돌리기를 폐기하지 못했다 — 같은 값이 다시 적용될 수 있어 콘솔을 바꾸기 전에 멈춘다."""
+
+
+def warn(msg):
+    """운영자에게 보이는 경고(/api/status warnings)에 한 줄 남긴다."""
+    _warn(msg)
+
+
 def _warn(msg):
     if msg not in WARNINGS:
         WARNINGS.append(msg)
@@ -388,7 +483,7 @@ def backup_bad(path, why):
     같은 내용의 보관본이 이미 있으면 또 만들지 않는다(그것도 '보관됨'). 보관본 경로를 돌려준다.
     복사에 실패하면 None 을 돌려주고 그 파일을 BLOCKED 에 올린다 — check_writable 이 보관이 확인될 때까지 저장을 거부한다."""
     path = Path(path)
-    key = str(path)
+    key = _key(path)
     with _BACKUP_LOCK:
         try:
             data = path.read_bytes()
@@ -429,9 +524,233 @@ def backup_bad(path, why):
 
 def check_writable(path):
     """덮어쓰기 직전 관문: 원본 보관이 안 된 파일이면 보관을 다시 시도하고, 그래도 안 되면 SaveBlocked."""
-    key = str(Path(path))
+    key = _key(path)
     why = BLOCKED.get(key)
     if why is None:
         return
     if backup_bad(path, why) is None and key in BLOCKED:
         raise SaveBlocked(f"{Path(path).name} 의 원본을 따로 보관하지 못해 저장하지 않았습니다(디스크 공간·권한을 확인한 뒤 다시 시도해 주세요). 저장된 내용은 그대로 있습니다.")
+
+
+# ---------------------------------------------------------------- 열기 전 내리기 확인: 콘솔에 '열기'를 쓰는 하나뿐인 길
+_DSP_SCOPES = ("dyn", "eq", "flt", "gate", "preins", "postins", "in")
+_OPEN_LAST = ("on", "lc", "hc", "hpon", "vph")       # 값이 켜짐(1)이면 소리 길·DSP 를 여는 스위치 이름
+
+
+def node_of(addr):
+    """표준 주소 → 그 주소가 속한 자리: '/ch/1/send/2/lvl' → '/ch/1', '/ch/1/dyn/gain' → '/ch/1/dyn'(DSP 한 덩어리), '/main/1/eq/2g' → '/main/1/eq'."""
+    p = canon_addr(addr).strip("/").split("/")
+    if len(p) >= 2 and p[0] in ("ch", "aux", "bus", "main", "mtx", "dca"):
+        if len(p) >= 4 and p[0] in ("ch", "main") and p[2] in _DSP_SCOPES:
+            return "/" + "/".join(p[:3])
+        return "/" + "/".join(p[:2])
+    return "/" + "/".join(p[:3])
+
+
+def _is_opening(addr, value):
+    """이 쓰기가 소리 길을 '여는' 것인가: 뮤트 풀기(표준 철자 기준, 값이 반대인 X32 철자 반영)·켜기·DSP 켜기."""
+    c, inv = _canon(addr)
+    try:
+        on = float(value) >= 0.5
+    except (TypeError, ValueError):
+        return True            # 값을 모르면 연 것으로 본다
+    last = c.rsplit("/", 1)[-1]
+    if last == "mute":
+        return (not on) if not inv else on
+    return last in _OPEN_LAST and on
+
+
+class OpenGate:
+    """콘솔에 '열기'(뮤트 풀기·센드·메인 켜기·DSP 켜기·레벨 올리기)를 쓰는 하나뿐인 관문 — 내리기 확인과 소리 길 의존을 한곳에서 판단한다.
+     1) lower(): 내리라고 쓰고 '읽은 값'으로 확인(유한·목표+1 dB 이하, 읽기 실패·시간 초과도 미확인 표본으로 세어 짧게 최대 3회 재확인).
+        확인되지 않으면 그 자리(와 그 센드가 들어가는 버스·메인)를 '실패'로 적는다.
+     2) set()/send(): 모든 콘솔 쓰기가 지나간다. 열기 쓰기는 실패한 자리와 이어진 길(채널→센드→버스→메인·매트릭스, 이미 켜져 있는 센드 포함,
+        표준 철자로 비교)이면 쓰기 전에 예외 — 쓴 뒤가 아니다.
+    tools: _num(주소)·w(set/send)·_reply_num(쓰기 답에서 실제 값)·LIMITS 를 가진 콘솔 도구. err: 거부할 때 던질 예외 종류."""
+
+    def __init__(self, tools, plan=None, err=ValueError):
+        self.t, self.err = tools, err
+        self.plan = {canon_addr(a): v for a, v in (plan or {}).items()}
+        self.failed = {}          # 자리 → 내리기가 확인되지 않은 주소(이 호출에서)
+        self.shared = getattr(tools, "_open_fail", None)      # 요청 사이에 공유하는 실패 기억(자리 → (주소, 시각)) — 슬라이더 요청과 '켜기' 요청이 따로 와도 이어진다
+        if self.shared is None:
+            self.shared = {}
+            try:
+                tools._open_fail = self.shared
+            except AttributeError:
+                pass
+        self._edges = {}
+
+    FAIL_TTL = 600.0          # 공유 실패 기억이 유지되는 시간(초). 그 자리의 레벨 쓰기가 확인되면 바로 지워진다
+
+    def active_failed(self):
+        """이 호출의 실패 + 아직 유효한 이전 요청의 실패(자리 → 주소)."""
+        now = time.monotonic()
+        out = {}
+        for k in list(self.shared):
+            m = self.shared[k]
+            for a in [a for a, t in m.items() if now - t > self.FAIL_TTL]:
+                del m[a]
+            if not m:
+                del self.shared[k]
+                continue
+            out[k] = sorted(m)
+        for k, a in self.failed.items():
+            out.setdefault(k, [])
+            if a not in out[k]:
+                out[k].append(a)
+        return out
+
+    @staticmethod
+    def tolerance(target):
+        """확인 허용 오차(dB): 보통 1 dB, -50 dB 아래는 콘솔 눈금이 거칠어 3 dB."""
+        return 1.0 if float(target) > -50.0 else 3.0
+
+    # ---- 읽기·확인
+    def _read(self, addr):
+        try:
+            return self.t._num(addr)
+        except TimeoutError:
+            return None
+
+    def verify(self, addr, target, got, exact=False):
+        """got(쓰기 답에서 읽은 값, 못 읽었으면 None)를 확인. 돌려주는 값: (통과, 마지막으로 읽은 값).
+        exact=False: 목표 이하면 통과(열기 전 '내리기' 확인 — 더 조용한 것은 안전). exact=True: 목표와 오차 안(양쪽) —
+        올리기·중립값으로의 복원·사용자가 정한 값은 '내려가 있으면 안 됨'(EQ 중립 0 을 요청했는데 -6 이 남은 것을 성공으로 보지 않는다).
+        X32 의 -90 dB 이하 무음(-144 로 읽힘)은 목표도 -90 이하일 때 양쪽 모두 통과."""
+        target = float(target)
+        tol = self.tolerance(target)
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.05)
+                got = self._read(addr)
+            if got is not None and math.isfinite(got):
+                if got <= target + tol and (not exact or got >= target - tol or (got <= -90.0 and target <= -90.0)
+                                            or (got <= SILENCE_DB and target <= -89.0)):      # X32 1024단계 눈금: -89.5 dB 이하 목표는 맨 아래 칸(-144)으로 읽힌다
+                    self._clear(addr)
+                    return True, got
+        if got is None or not math.isfinite(got) or got > target + tol:      # 읽지 못했거나 목표보다 '시끄러운' 쪽일 때만 공유 실패로 기억(올리기를 무시당해 오히려 조용한 쪽은 열기를 막지 않는다)
+            self.fail(addr)
+        return False, got
+
+    def lower(self, addr, target, write=None, exact=False, opening=False, raise_timeout=False):
+        """값을 쓰고(write 가 있으면 그것으로) 확인한다. 시간 초과는 미확인 표본. (통과, 마지막으로 읽은 값).
+        opening=True 면 올리는(여는) 쓰기라서 쓰기 전에 막힘 검사를 한다. raise_timeout=True 면 쓰기 답의 시간 초과를 그대로 던진다(씬 적용의 올리기: 도중 실패 규칙)."""
+        if opening:
+            self._guard(addr, target, True)
+        try:
+            got = self.t._reply_num(write() if write else self.t.w.set(addr, float(target)))
+        except TimeoutError:
+            if raise_timeout:
+                raise
+            got = None
+        return self.verify(addr, target, got, exact)
+
+    def _clear(self, addr):
+        """이 주소의 레벨 쓰기가 확인되면 그 주소 때문에 적혀 있던 공유 실패를 지운다."""
+        c = canon_addr(addr)
+        for k in list(self.shared):
+            self.shared[k].pop(c, None)         # 이 주소의 기억만 지운다(같은 자리의 다른 주소 실패는 그대로)
+            if not self.shared[k]:
+                del self.shared[k]
+
+    def fail(self, addr):
+        c = canon_addr(addr)
+        keys = [node_of(c)]
+        p = c.strip("/").split("/")
+        if len(p) >= 4 and p[0] == "ch" and p[2] in ("send", "main") and p[3].isdigit():
+            keys.append(f"/{'bus' if p[2] == 'send' else 'main'}/{p[3]}")      # 이 센드가 들어가는 버스·메인도 옛 레벨로 센드를 받는다
+        elif len(p) >= 4 and p[0] in ("bus", "main") and p[2] == "send" and p[3].upper().startswith("MX"):
+            keys.append(f"/mtx/{p[3][2:]}")
+        now = time.monotonic()
+        for i, k in enumerate(keys):
+            if i == 0:
+                self.failed[k] = c
+            else:
+                self.failed.setdefault(k, c)
+            self.shared.setdefault(k, {})[c] = now      # 자리마다 {주소: 시각} — 두 번째 실패가 첫 실패를 덮어쓰지 않는다
+
+    # ---- 소리 길 의존
+    def _on(self, addr):
+        if self.plan.get(addr) in (1, 1.0, True):
+            return True
+        if addr in self.plan:
+            return False
+        v = self._read(addr)
+        return v is None or v >= 0.5          # 읽지 못하면 켜져 있다고 본다(닫는 쪽)
+
+    def _edge(self, addr):
+        if addr not in self._edges:
+            self._edges[addr] = self._on(addr)
+        return self._edges[addr]
+
+    def _down(self, node):
+        k, _, n = node.strip("/").partition("/")
+        lim = self.t.LIMITS
+        out = set()
+        if k == "ch":
+            out |= {f"/bus/{b}" for b in range(1, lim.get("bus", 0) + 1) if self._edge(f"/ch/{n}/send/{b}/on")}
+            out |= {f"/main/{m}" for m in range(1, lim.get("main", 0) + 1) if self._edge(f"/ch/{n}/main/{m}/on")}
+        elif k in ("bus", "main"):
+            out |= {f"/mtx/{x}" for x in range(1, lim.get("mtx", 0) + 1) if self._edge(f"/{k}/{n}/send/MX{x}/on")}
+        return out
+
+    def _up(self, node):
+        k, _, n = node.strip("/").partition("/")
+        lim = self.t.LIMITS
+        out = set()
+        if k in ("bus", "main"):
+            kind = "send" if k == "bus" else "main"
+            out |= {f"/ch/{c}" for c in range(1, lim.get("ch", 0) + 1) if self._edge(f"/ch/{c}/{kind}/{n}/on")}
+        elif k == "mtx":
+            out |= {f"/bus/{b}" for b in range(1, lim.get("bus", 0) + 1) if self._edge(f"/bus/{b}/send/MX{n}/on")}
+            out |= {f"/main/{m}" for m in range(1, lim.get("main", 0) + 1) if self._edge(f"/main/{m}/send/MX{n}/on")}
+        return out
+
+    def _closure(self, node, step):
+        seen, todo = {node}, [node]
+        while todo:
+            for x in step(todo.pop()):
+                if x not in seen:
+                    seen.add(x)
+                    todo.append(x)
+        return seen
+
+    def deps(self, addr):
+        """이 주소를 열 때 소리가 지나가는 자리들: 자기 자리 + (보내는 센드라면) 받는 버스·메인 + 켜져 있는 길을 따라 아래(버스·메인·매트릭스)와 위(그 버스로 들어오는 채널)."""
+        c = canon_addr(addr)
+        node = node_of(c)
+        d = {node}
+        p = c.strip("/").split("/")
+        if len(p) >= 4 and p[0] == "ch" and p[2] in ("send", "main") and p[3].isdigit():
+            d.add(f"/{'bus' if p[2] == 'send' else 'main'}/{p[3]}")
+        for n in list(d):
+            d |= self._closure(n, self._down) | self._closure(n, self._up)
+        return d
+
+    def blocked(self, addr):
+        """이 주소를 여는 것을 막는 '내리기 미확인' 주소 목록(없으면 빈 목록). 실패가 없으면 콘솔을 읽지 않는다."""
+        failed = self.active_failed()
+        if not failed:
+            return []
+        d = self.deps(addr)
+        return sorted({a for k, al in failed.items() if any(k == x or k.startswith(x + "/") or x.startswith(k + "/") for x in d) for a in al})
+
+    # ---- 쓰기 관문
+    def _guard(self, addr, value, opening):
+        if opening is None:
+            opening = _is_opening(addr, value)
+        if opening:
+            hit = self.blocked(addr)
+            if hit:
+                raise self.err(f"{canon_addr(addr)} 을(를) 열지 않았습니다 — 내리기가 확인되지 않은 곳({', '.join(hit)})과 이어진 소리 길이라 옛 레벨로 소리가 납니다.")
+
+    def set(self, addr, value, opening=None):
+        """값을 쓰고 콘솔의 답을 돌려준다. opening=None 이면 주소·값으로 열기 여부를 판단(뮤트 풀기·켜기). 열기이고 막혀 있으면 쓰기 전에 예외."""
+        self._guard(addr, value, opening)
+        return self.t.w.set(addr, value)
+
+    def send(self, addr, value, opening=False):
+        """답을 기다리지 않는 쓰기(페이드 중간값). 레벨을 올리는 쪽이면 opening=True."""
+        self._guard(addr, value, opening)
+        return self.t.w.send(addr, value)

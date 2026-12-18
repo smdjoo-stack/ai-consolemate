@@ -110,8 +110,7 @@ def apply(tools, ch, gender, age, mic="handheld", use="speech", preview=False, r
     if not preview:
         if record is not None:
             record(before)         # 첫 쓰기 '전에' 되돌리기 값을 남긴다(도중에 실패해도 되돌릴 수 있음)
-        for key, val, _ in items:
-            tools.set_channel_param(ch, key, val, confirmed=True)
+        tools.set_channel_params(ch, [(key, val) for key, val, _ in items], confirmed=True)     # 끄기 → 값(확인) → 켜기(마지막) 순서는 도구가 지킨다
     return {"channel": ch, "name": tools._name("ch", ch), "changes": changes, "why": why, "undo": before,
             "preset": f"{GENDERS[gender]} · {AGES[age]} · {MICS[mic]} · {USES[use]}"}
 
@@ -122,8 +121,13 @@ def tweak(tools, ch, kind, record=None):
         raise ValueError("알 수 없는 다듬기입니다.")
     ch = int(ch)
     before, done = {}, []
-    if record is not None:
-        record(before)             # 같은 dict 를 먼저 올려 두고 쓰기 직전마다 채운다 — 도중에 실패해도 그때까지 바꾼 값은 되돌릴 수 있음
+    pub = []                       # 첫 쓰기 '직전'에 한 번만 되돌리기 값을 올린다(같은 dict — 이후 쓰기마다 채워짐). 아무것도 안 쓰면 올리지 않음
+
+    def write(key, val):
+        if record is not None and not pub:
+            pub.append(1)
+            record(before)
+        tools.set_channel_params(ch, [(key, val)], confirmed=True)      # DSP 쓰기는 도구의 순서 규칙(끄기→값 확인→켜기)을 지나간다
     for band, delta in t["eq"]:
         if tools.family == "x32" and band in ("l", "h"):
             band, delta = "4", delta     # X32는 4번 밴드로 대신
@@ -135,25 +139,23 @@ def tweak(tools, ch, kind, record=None):
         if abs(new - cur) < 0.05:
             done.append(f"{key} 는 이미 한계(±{TWEAK_LIMIT:g} dB)예요")
             continue
-        tools.set_channel_param(ch, key, new, confirmed=True)
+        write(key, new)
         f = tools._num_opt(tools._param_spec(ch, f"eq_{band}f")[0])
         where = "" if f is None else f" ({round(f / 1000, 1)}k Hz)" if f >= 1000 else f" ({round(f)} Hz)"
         done.append(f"{band}번 밴드{where} {cur:+.1f} → {new:+.1f} dB")
     if t.get("f2"):
         addr = tools._param_spec(ch, "eq_2f")[0]
         before["eq_2f"] = tools._num_opt(addr)
-        tools.set_channel_param(ch, "eq_2f", t["f2"], confirmed=True)
+        write("eq_2f", t["f2"])
     if t["lc"]:
         addr = tools._param_spec(ch, "lcf")[0]
         cur = float(tools._num_opt(addr) or 100)
         before["lcf"] = cur
-        tools.set_channel_param(ch, "lcf", max(40, min(300, cur + t["lc"])), confirmed=True)
+        write("lcf", max(40, min(300, cur + t["lc"])))
     say = t["say"] + (" — " + ", ".join(done) if done else "")
     return {"channel": ch, "name": tools._name("ch", ch), "say": say, "detail": done, "undo": before}
 
 
 def restore(tools, ch, before):
-    for key, val in (before or {}).items():
-        if val is not None:
-            tools.set_channel_param(int(ch), key, val, confirmed=True)
+    tools.set_channel_params(int(ch), [(key, val) for key, val in (before or {}).items() if val is not None], confirmed=True)     # 켜기는 마지막
     return {"ok": True}

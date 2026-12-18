@@ -137,7 +137,11 @@ class ToneStore:
         p = self.path()
         with self.lock, safety.file_lock(p.with_name(p.name + ".lock")):
             self._read()
-            yield
+            try:
+                yield
+            except BaseException:
+                self._read()        # 저장이 거부·실패했으면 메모리에서 고친 것을 버리고 디스크 내용으로 되돌린다
+                raise
 
     def _write(self):
         safety.atomic_write_text(self.path(), json.dumps(self._tones, ensure_ascii=False, indent=1))
@@ -265,6 +269,5 @@ def apply_items(tools, ch, items, preview=False, record=None):
     if not preview:
         if record is not None:
             record(before)         # 첫 쓰기 '전에' 되돌리기 값을 남긴다
-        for key, val, _ in items:
-            tools.set_channel_param(ch, key, val, confirmed=True)
+        tools.set_channel_params(ch, [(key, val) for key, val, _ in items], confirmed=True)     # 끄기 → 값(확인) → 켜기(마지막) 순서는 도구가 지킨다
     return {"channel": ch, "name": tools._name("ch", ch), "changes": changes, "notes": notes, "undo": before}

@@ -80,17 +80,38 @@ def decode(buf: bytes):
     return address, args
 
 
+def _num_ok(a):
+    return isinstance(a, (int, float)) and not isinstance(a, bool) and math.isfinite(a)
+
+
+_SWITCH_FORMS = {("0", 0), ("1", 1), ("OFF", 0), ("ON", 1)}      # 두 칸짜리 스위치 답으로 인정하는 꼴(이름표, 정수 값)
+
+
 def number_of(args):
-    """응답 값들 중 숫자 값(마지막 숫자)을 꺼냅니다. WING 은 보통 [문자, 0~1 값, 실제 값] 형태로 답합니다."""
-    nums = [a for a in args if isinstance(a, (int, float))]
-    if nums:
-        return nums[-1]
-    for a in args:
-        try:
-            return float(a)
-        except (TypeError, ValueError):
-            pass
-    return None
+    """응답에서 '실제 값'을 꺼냅니다. 전송 경계에서 답의 모양을 따져 읽는다.
+     · 첫 칸이 글자(이름표 — 숫자처럼 생긴 표시 글자 '10.0' 도 이름표다)이면 [이름표, 정규화, 실제] 세 칸이어야 하고 마지막 칸이 유한한 숫자여야 한다.
+       실제 값 칸이 없는 두 칸 [이름표, 실수]·마지막이 NaN·무한대·숫자 아님은 None(= 확인 불가) — 정규화 값을 dB 처럼 읽지 않는다.
+       예외: 정수 스위치 답 [이름표, 정수] 중 ('0',0)·('1',1)·('OFF',0)·('ON',1) 만 그 정수 값으로 읽는다(그 밖의 두 칸은 모호하므로 None).
+     · 첫 칸이 숫자인 답([값] 또는 [값, …]) — 마지막 칸이 숫자여야 한다. 뒤에 숫자 아닌 칸이 붙으면 None."""
+    args = list(args or [])
+    if not args:
+        return None
+    def as_num(a):
+        if isinstance(a, str):
+            try:
+                a = float(a)
+            except ValueError:
+                return None
+        return a if _num_ok(a) else None
+    first = args[0]
+    if isinstance(first, str) and len(args) >= 2:
+        if len(args) == 2:
+            v = args[1]
+            if isinstance(v, int) and not isinstance(v, bool) and (first.strip().upper(), v) in _SWITCH_FORMS:
+                return v
+            return None
+        return as_num(args[-1])
+    return as_num(args[-1])
 
 
 def text_of(args):
