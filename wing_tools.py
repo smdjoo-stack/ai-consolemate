@@ -274,8 +274,8 @@ TOOLS = [
     },
     {
         "name": "plan_setup",
-        "description": "교회 표준 채널 배치(첫 설정)를 미리 보여 줍니다(콘솔은 바꾸지 않음). items 는 쓰는 악기·마이크 키: kick,snare,hihat,tom,oh,bass,egtr1,egtr2,agtr,keyl,keyr,pianol,pianor,leader,sing1,sing2,sing3,sing4,pastor,mc,hand1,hand2,medial,mediar. "
-                       "번호는 고정(킥=1 … 영상R=24)이라 안 쓰는 칸은 비워 둡니다. 이미 다른 이름이 있는 채널은 overwrite=true 일 때만 덮어씁니다.",
+        "description": "교회 표준 채널 배치(첫 설정)를 미리 보여 줍니다(콘솔은 바꾸지 않음). items 는 쓰는 악기·마이크 키: drumL,drumR,bass,egtr1,egtr2,agtr,keyl,keyr,pianol,pianor,leader,sing1,sing2,sing3,sing4,pastor,mc,hand1,hand2,medial,mediar. "
+                       "번호는 고정(드럼L=1, 드럼R=2, 베이스=3 … 영상R=21)이라 안 쓰는 칸은 비워 둡니다. 이미 다른 이름이 있는 채널은 overwrite=true 일 때만 덮어씁니다.",
         "input_schema": {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "string"}}, "overwrite": {"type": "boolean"}}, "required": ["items"]},
     },
     {

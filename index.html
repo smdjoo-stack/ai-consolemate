@@ -2692,7 +2692,7 @@ async function openSetup() {
       <div class="stp-grid">${grp(g).map(x => `<label><input type="checkbox" class="stk" value="${x.key}"><span>${esc(x.name)} <small>${x.channel}번</small></span></label>`).join('')}</div>`).join('');
   openDialog(`
     <header><h3>🧭 첫 설정 도우미</h3>
-      <p>우리 교회가 쓰는 악기·마이크를 고르면, 정해진 번호(킥=1번 … 영상R=24번)에 채널 이름을 붙여 줘요. 안 쓰는 칸은 비워 두기 때문에 편성이 바뀌어도 번호가 그대로예요. 게인·페이더·소리는 바꾸지 않아요.</p></header>
+      <p>우리 교회가 쓰는 악기·마이크를 고르면, 정해진 번호(드럼L=1번, 드럼R=2번, 베이스=3번 … 영상R=21번)에 채널 이름을 붙여 줘요. 안 쓰는 칸은 비워 두기 때문에 편성이 바뀌어도 번호가 그대로예요. 게인·페이더·소리는 바꾸지 않아요.</p></header>
     <div class="body">
       <div class="chips">${Object.entries(cat.presets).map(([k, v]) => `<span role="button" tabindex="0" data-p="${k}" style="cursor:pointer">${esc(v.name)}</span>`).join('')}</div>
       ${body}
