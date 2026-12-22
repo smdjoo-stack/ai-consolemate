@@ -4,6 +4,8 @@ scenes.json
 speakers.json
 tones.json
 scenes.undo.json
+open_failures.json
+open_failures.json.lock
 *.bad-*
 manuals/
 *.tmp

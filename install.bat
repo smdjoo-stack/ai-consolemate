@@ -34,7 +34,7 @@ if errorlevel 1 (
 )
 echo [2/3] Packages OK
 
-rem 3) Desktop shortcut "AI 콘솔메이트" (Korean name built from character codes so this file stays plain ASCII)
+rem 3) Desktop shortcut (Korean name built from character codes so this file stays plain ASCII)
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$n = 'AI ' + [string]::new([char[]](0xCF58,0xC194,0xBA54,0xC774,0xD2B8)); $p = Join-Path ([Environment]::GetFolderPath('Desktop')) ($n + '.lnk'); $s = (New-Object -ComObject WScript.Shell).CreateShortcut($p); $s.TargetPath = '%~dp0start.bat'; $s.WorkingDirectory = '%~dp0'; $s.IconLocation = $env:SystemRoot + '\System32\SndVol.exe,0'; $s.WindowStyle = 7; $s.Save()"
 echo [3/3] Desktop shortcut created
 echo.

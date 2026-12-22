@@ -7,13 +7,17 @@
  - 예배 순서(씬)에 담긴 OSC 주소는 허용 목록(채널·버스의 뮤트·페이더·센드)에 있는 것만 통과합니다.
 """
 
+import json
 import math
+import os
 import re
+import threading
 import time
+from pathlib import Path
 
 MAX_RAISE_DB = 10.0        # 한 번에 이보다 크게 올리려면 사용자 확인 필요
 SILENCE_DB = -143.9        # 이하는 '완전히 꺼짐(-∞)'으로 봄
-SILENCE_BASE_DB = -20.0    # -∞ 에서 올릴 때 기준: 이 값 + MAX_RAISE_DB(= -10 dB) 까지는 확인 없이 허용 (꺼진 채널 살리기)
+SILENCE_BASE_DB = -40.0    # -∞ 에서 올릴 때 기준: 이 값 + MAX_RAISE_DB(= -30 dB) 까지는 확인 없이 허용 (꺼진 채널 살리기). 오너 결정 2026-12-18(DECISIONS.md): 입력 채널·모니터 버스 등 소리가 곧바로 나가는 자리는 -30 dB 까지만(전엔 -10 dB). 모든 레벨 경로가 이 한 함수를 지난다
 LEVEL_MIN, LEVEL_MAX = -144.0, 10.0
 RAW_ABS_MAX = 1e6          # 이름만 검증하는 원시 값(이펙트·컴프 세부값)의 상식 한계 — 기종별 정확한 범위는 알 수 없음
 
@@ -51,7 +55,7 @@ def raw_value(v, what="값"):
 
 def raise_needs_confirm(cur, target):
     """현재 값 cur 에서 target 으로 올리는 것이 확인이 필요한 크기인가.
-    -∞(꺼짐)은 SILENCE_BASE_DB 에서 시작한 것으로 봄 — 그래서 꺼진 채널은 -10 dB 까지만 확인 없이 열립니다.
+    -∞(꺼짐)은 SILENCE_BASE_DB 에서 시작한 것으로 봄 — 그래서 꺼진 채널은 -30 dB 까지만 확인 없이 열립니다(-29 dB 부터 확인).
     현재 값을 읽지 못했으면(None) 얼마나 올리는 건지 알 수 없으니, 끄는 값(-∞)으로 보내는 것 말고는 모두 확인이 필요합니다."""
     if cur is None:
         return target > SILENCE_DB
@@ -83,6 +87,10 @@ _ALIASES = [      # (X32 원래 철자, WING 철자 — 같은 물리 주소를 
     (re.compile(r"^/(ch|aux)/(\d+)/mix/mlevel$"), lambda m: f"/{m[1]}/{m[2]}/main/2/lvl", False),
     (re.compile(r"^/(bus|mtx)/(\d+)/mix/fader$"), lambda m: f"/{m[1]}/{m[2]}/fdr", False),
     (re.compile(r"^/(bus|mtx)/(\d+)/mix/on$"), lambda m: f"/{m[1]}/{m[2]}/mute", True),
+    (re.compile(r"^/bus/(\d+)/mix/(\d+)/on$"), lambda m: f"/bus/{m[1]}/send/MX{m[2]}/on", False),        # X32: 버스 → 매트릭스 센드(번호가 매트릭스)
+    (re.compile(r"^/bus/(\d+)/mix/(\d+)/level$"), lambda m: f"/bus/{m[1]}/send/MX{m[2]}/lvl", False),
+    (re.compile(r"^/main/(st|m)/mix/(\d+)/on$"), lambda m: f"/main/{1 if m[1] == 'st' else 2}/send/MX{m[2]}/on", False),
+    (re.compile(r"^/main/(st|m)/mix/(\d+)/level$"), lambda m: f"/main/{1 if m[1] == 'st' else 2}/send/MX{m[2]}/lvl", False),
     (re.compile(r"^/main/st/mix/fader$"), lambda m: "/main/1/fdr", False),
     (re.compile(r"^/main/m/mix/fader$"), lambda m: "/main/2/fdr", False),
     (re.compile(r"^/main/st/mix/on$"), lambda m: "/main/1/mute", True),
@@ -560,6 +568,175 @@ def _is_opening(addr, value):
     return last in _OPEN_LAST and on
 
 
+class FailStore:
+    """'내리기가 확인되지 않은 자리' 기억 — 콘솔 하나(기종@주소)당 하나를 모든 입구가 함께 쓴다(round-9 C3).
+    화면 서버(app.py)·AI 도구(wing_mcp.py, 보통 따로 뜬 프로세스)·같은 프로세스의 여러 도구 객체가 각자 따로 갖고 있으면
+    한쪽에서 기록한 실패를 다른 쪽이 모르고 옛 레벨로 연다. 그래서 프로세스 안에서는 이 객체 하나로, 프로세스 사이에서는
+    작은 파일(CONSOLEMATE_FAILS, 기본 open_failures.json)로 잇는다. 자리마다 {주소: 시각}, 10분이 지나면 잊고, 레벨 쓰기가 확인되면 그 주소만 지운다.
+    파일을 못 읽거나 쓰면 프로세스 안 기억만으로 계속한다(안전한 쪽은 '기억이 더 많은 쪽'이라 잃어도 더 열리게 되지는 않지만 지킴이 약해질 수 있음 — 문서화)."""
+    TTL = 600.0
+    MAX_BYTES = 1024 * 1024          # 이보다 큰 파일은 망가진 것으로 보고 무시(9b)
+    FUTURE_SLACK = 60.0              # 시각이 이보다 미래면 시계가 뒤로 돈 것으로 보고 버림(영영 안 풀리는 잠금 방지)
+    LOCK_WAIT = 2.0                  # 프로세스 사이 잠금을 기다리는 최대 시간(초)
+
+    # 9b: 파일 내용은 '믿지 않는다' — 잘못된 파일이어도 snapshot()/관문 경로가 예외를 던지면 안 된다. 읽지 못하거나 쓰레기면 빈 것으로 본다.
+    # 이는 '열림 쪽으로 실패'하는 선택이지만 이 기억은 보조 장치이고, 모든 열기 길이 읽어 확인(OpenGate.lower/close)을 따로 거치므로 허용한다.
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._mem = {}            # 콘솔 → {자리: {주소: 벽시계 시각}}
+        self._sig = None
+        self._pending = []        # 파일에 아직 못 쓴 변경 — 잠금을 못 잡았거나 쓰기가 실패했을 때 잃지 않고 다음 호출에서 다시 시도
+        self._warned = False
+
+    @staticmethod
+    def _path():
+        return Path(os.environ.get("CONSOLEMATE_FAILS") or (Path(__file__).parent / "open_failures.json"))
+
+    @staticmethod
+    def _num_ok(t):
+        if not isinstance(t, (int, float)) or isinstance(t, bool):
+            return False
+        try:
+            return math.isfinite(t) and abs(t) < 1e15          # 401자리 정수처럼 float 로 못 바꾸는 값은 isfinite 가 OverflowError — 망가진 값으로 본다(round-10)
+        except (OverflowError, ValueError):
+            return False
+
+    @classmethod
+    def _sanitize(cls, data):
+        """파일에서 읽은 것 중 모양이 맞는 항목(문자열 키·유한한 숫자 시각)만 남긴다."""
+        out = {}
+        if not isinstance(data, dict):
+            return out
+        for c, nodes in data.items():
+            if not (isinstance(c, str) and isinstance(nodes, dict)):
+                continue
+            for k, m in nodes.items():
+                if not (isinstance(k, str) and isinstance(m, dict)):
+                    continue
+                for a, t in m.items():
+                    if isinstance(a, str) and cls._num_ok(t):
+                        out.setdefault(c, {}).setdefault(k, {})[a] = float(t)
+        return out
+
+    def _apply(self, op):
+        if op[0] == "add":
+            _, cid, keys, addr, t = op
+            for k in keys:
+                self._mem.setdefault(cid, {}).setdefault(k, {})[addr] = t
+        else:
+            _, cid, addr = op
+            for k in list(self._mem.get(cid, {})):
+                self._mem[cid][k].pop(addr, None)
+                if not self._mem[cid][k]:
+                    del self._mem[cid][k]
+            if cid in self._mem and not self._mem[cid]:
+                del self._mem[cid]
+
+    def _load(self):
+        p = self._path()
+        try:
+            st = p.stat()
+            sig = (str(p), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return          # 파일이 없으면 프로세스 안 기억을 그대로 쓴다
+        if sig == self._sig:
+            return
+        if st.st_size > self.MAX_BYTES:
+            data = {}       # 너무 크면 망가진 것으로 보고 무시
+        else:
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except ValueError:
+                data = {}   # 쓰레기 파일 = 빈 것
+            except OSError:
+                return      # 지금 못 읽음(잠깐일 수 있음) — 기억을 그대로 두고 다음에 다시
+        self._mem = self._sanitize(data)
+        for op in self._pending:          # 아직 파일에 못 쓴 내 변경을 다시 얹는다
+            self._apply(op)
+        self._sig = sig
+
+    def _save(self):
+        p = self._path()
+        tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps(self._mem, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, p)
+            st = p.stat()
+            self._sig = (str(p), st.st_mtime_ns, st.st_size)
+            return True
+        except OSError:
+            try:
+                tmp.unlink()          # 바꿔치기 실패 시 임시 파일을 남기지 않는다
+            except OSError:
+                pass
+            return False
+
+    def _prune(self):
+        now = time.time()
+        for c in list(self._mem):
+            for k in list(self._mem[c]):
+                m = self._mem[c][k]
+                for a in [a for a, t in m.items() if not self._num_ok(t) or now - t > self.TTL or t - now > self.FUTURE_SLACK]:
+                    del m[a]
+                if not m:
+                    del self._mem[c][k]
+            if not self._mem[c]:
+                del self._mem[c]
+        self._pending = [op for op in self._pending if op[0] != "add" or now - op[4] <= self.TTL][-200:]
+
+    def _warn_once(self, why):
+        if not self._warned:
+            self._warned = True
+            warn(f"{self._path().name} 에 '내리기 확인 안 된 자리' 기록을 쓰지 못했습니다({why}). 이 프로그램 안에서만 기억하므로 화면 서버와 AI 도구 사이에 공유되지 않습니다 — 폴더 쓰기 권한을 확인하세요.")
+
+    def _commit(self):
+        """프로세스 사이 잠금 안에서 파일을 다시 읽고(다른 프로세스의 기록 보존) 내 변경을 얹어 쓴다. 잠금을 못 잡으면 변경은 메모리·pending 에 남는다."""
+        p = self._path()
+        try:
+            with file_lock(p.with_name(p.name + ".lock"), self.LOCK_WAIT):
+                self._sig = None
+                self._load()
+                self._prune()
+                if self._save():
+                    self._pending = []
+                else:
+                    self._warn_once("파일 쓰기 실패")
+        except TimeoutError:
+            pass                          # 다른 프로세스가 쥐고 있음 — 변경은 pending 에 있고 다음 호출에서 다시 시도
+        except OSError as e:
+            self._warn_once(f"잠금 파일 열기 실패: {e}")
+
+    def snapshot(self, cid):
+        """{자리: [주소…]} — 아직 유효한 실패만."""
+        with self._lock:
+            self._load()
+            self._prune()
+            if self._pending:
+                self._commit()            # 못 쓴 변경이 남아 있으면 이번에 다시 시도
+            return {k: sorted(m) for k, m in self._mem.get(cid, {}).items()}
+
+    def add(self, cid, keys, addr):
+        with self._lock:
+            op = ("add", cid, list(keys), addr, time.time())
+            self._pending.append(op)
+            self._apply(op)
+            self._commit()
+
+    def discard(self, cid, addr):
+        with self._lock:
+            self._load()
+            if not any(addr in m for m in self._mem.get(cid, {}).values()) and not self._pending:
+                return                    # 지울 것이 없으면 파일을 건드리지 않는다
+            op = ("del", cid, addr)
+            self._pending.append(op)
+            self._apply(op)
+            self._commit()
+
+
+FAILS = FailStore()
+
+
 class OpenGate:
     """콘솔에 '열기'(뮤트 풀기·센드·메인 켜기·DSP 켜기·레벨 올리기)를 쓰는 하나뿐인 관문 — 내리기 확인과 소리 길 의존을 한곳에서 판단한다.
      1) lower(): 내리라고 쓰고 '읽은 값'으로 확인(유한·목표+1 dB 이하, 읽기 실패·시간 초과도 미확인 표본으로 세어 짧게 최대 3회 재확인).
@@ -572,29 +749,17 @@ class OpenGate:
         self.t, self.err = tools, err
         self.plan = {canon_addr(a): v for a, v in (plan or {}).items()}
         self.failed = {}          # 자리 → 내리기가 확인되지 않은 주소(이 호출에서)
-        self.shared = getattr(tools, "_open_fail", None)      # 요청 사이에 공유하는 실패 기억(자리 → (주소, 시각)) — 슬라이더 요청과 '켜기' 요청이 따로 와도 이어진다
-        if self.shared is None:
-            self.shared = {}
-            try:
-                tools._open_fail = self.shared
-            except AttributeError:
-                pass
+        try:
+            self.cid = tools.console_id()          # 콘솔 하나(기종@주소)당 실패 기억 하나 — 화면 서버·AI 도구·여러 도구 객체가 함께 쓴다(FailStore)
+        except AttributeError:
+            self.cid = f"tools@{id(tools)}"
         self._edges = {}
 
-    FAIL_TTL = 600.0          # 공유 실패 기억이 유지되는 시간(초). 그 자리의 레벨 쓰기가 확인되면 바로 지워진다
+    FAIL_TTL = FailStore.TTL          # 공유 실패 기억이 유지되는 시간(초, 10분). 그 자리의 레벨 쓰기가 확인되면 바로 지워진다
 
     def active_failed(self):
-        """이 호출의 실패 + 아직 유효한 이전 요청의 실패(자리 → 주소)."""
-        now = time.monotonic()
-        out = {}
-        for k in list(self.shared):
-            m = self.shared[k]
-            for a in [a for a, t in m.items() if now - t > self.FAIL_TTL]:
-                del m[a]
-            if not m:
-                del self.shared[k]
-                continue
-            out[k] = sorted(m)
+        """이 호출의 실패 + 아직 유효한 이전 요청(다른 입구 포함)의 실패(자리 → 주소)."""
+        out = {k: list(al) for k, al in FAILS.snapshot(self.cid).items()}
         for k, a in self.failed.items():
             out.setdefault(k, [])
             if a not in out[k]:
@@ -642,17 +807,32 @@ class OpenGate:
             got = self.t._reply_num(write() if write else self.t.w.set(addr, float(target)))
         except TimeoutError:
             if raise_timeout:
+                self.fail(addr)      # 답이 없으면 콘솔 값을 알 수 없다 — 던지기 전에 공유 실패로 기억해 뒤따르는 뮤트 풀기·켜기가 막히게 한다(round-8 T1)
                 raise
             got = None
         return self.verify(addr, target, got, exact)
 
+    def close(self, addr, value):
+        """닫는 쓰기(뮤트 켜기·센드 끄기)를 하고 콘솔이 돌려준 값(없으면 읽기, 최대 3회)으로 확인한다 — round-9 C1.
+        닫힘이 확인되지 않으면 그 자리를 공유 실패로 적고 False(그 자리와 이어진 열기·올리기가 막힌다). 쓰기 답 시간 초과는 미확인 표본."""
+        value = float(value)
+        try:
+            got = self.t._reply_num(self.t.w.set(addr, int(value)))
+        except TimeoutError:
+            got = None
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.05)
+                got = self._read(addr)
+            if got is not None and math.isfinite(got) and abs(got - value) < 0.5:
+                self._clear(addr)
+                return True
+        self.fail(addr)
+        return False
+
     def _clear(self, addr):
-        """이 주소의 레벨 쓰기가 확인되면 그 주소 때문에 적혀 있던 공유 실패를 지운다."""
-        c = canon_addr(addr)
-        for k in list(self.shared):
-            self.shared[k].pop(c, None)         # 이 주소의 기억만 지운다(같은 자리의 다른 주소 실패는 그대로)
-            if not self.shared[k]:
-                del self.shared[k]
+        """이 주소의 레벨 쓰기가 확인되면 그 주소 때문에 적혀 있던 공유 실패를 지운다(이 주소의 기억만 — 같은 자리의 다른 주소 실패는 그대로)."""
+        FAILS.discard(self.cid, canon_addr(addr))
 
     def fail(self, addr):
         c = canon_addr(addr)
@@ -662,13 +842,12 @@ class OpenGate:
             keys.append(f"/{'bus' if p[2] == 'send' else 'main'}/{p[3]}")      # 이 센드가 들어가는 버스·메인도 옛 레벨로 센드를 받는다
         elif len(p) >= 4 and p[0] in ("bus", "main") and p[2] == "send" and p[3].upper().startswith("MX"):
             keys.append(f"/mtx/{p[3][2:]}")
-        now = time.monotonic()
         for i, k in enumerate(keys):
             if i == 0:
                 self.failed[k] = c
             else:
                 self.failed.setdefault(k, c)
-            self.shared.setdefault(k, {})[c] = now      # 자리마다 {주소: 시각} — 두 번째 실패가 첫 실패를 덮어쓰지 않는다
+        FAILS.add(self.cid, keys, c)      # 자리마다 {주소: 시각} — 두 번째 실패가 첫 실패를 덮어쓰지 않는다
 
     # ---- 소리 길 의존
     def _on(self, addr):
@@ -724,6 +903,8 @@ class OpenGate:
         p = c.strip("/").split("/")
         if len(p) >= 4 and p[0] == "ch" and p[2] in ("send", "main") and p[3].isdigit():
             d.add(f"/{'bus' if p[2] == 'send' else 'main'}/{p[3]}")
+        elif len(p) >= 4 and p[0] in ("bus", "main") and p[2] == "send" and p[3].upper().startswith("MX") and p[3][2:].isdigit():
+            d.add(f"/mtx/{int(p[3][2:])}")      # 버스·메인 → 매트릭스 센드를 '지금 켜려는' 길의 도착지(아직 꺼져 있어 길 따라가기로는 안 잡힘) — 매트릭스 레벨 실패가 막는다(round-9 C2)
         for n in list(d):
             d |= self._closure(n, self._down) | self._closure(n, self._up)
         return d

@@ -21,7 +21,7 @@ FILES = [
     "wing_knowledge.md", "x32_knowledge.md", "index.html", "requirements.txt", "start.bat", "install.bat", "실행.bat",
     "테스트(콘솔없이).bat", "README.md", "LICENSE",
 ]
-NEVER = {"config.json", "scenes.json", "speakers.json", "tones.json"}     # 교회별 정보 — 절대 넣지 않음
+NEVER = {"config.json", "scenes.json", "speakers.json", "tones.json", "open_failures.json", "open_failures.json.lock"}     # 교회별 정보 — 절대 넣지 않음
 
 # 실제 키 모양 (설명 글자는 통과)
 REAL_KEY = re.compile(rb"sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}")

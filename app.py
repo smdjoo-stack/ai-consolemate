@@ -1302,7 +1302,7 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                     if act == "detect":
                         r = t.detect_feedback()
                     elif act == "apply":
-                        r = t.apply_feedback_notch(data.get("freq_hz"), data.get("cut_db", 6), confirmed=_flag(data.get("confirmed")))
+                        r = t.apply_feedback_notch(data.get("freq_hz"), data.get("cut_db", 6), confirmed=_flag(data.get("confirmed")), q=data.get("q", 8.0))
                     else:
                         r = t.undo_feedback_notch()
                     self._json({"ok": True, "result": r})

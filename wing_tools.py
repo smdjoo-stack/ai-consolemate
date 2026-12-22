@@ -457,6 +457,7 @@ TOOLS = [
             "properties": {
                 "freq_hz": {"type": "number", "minimum": 20, "maximum": 20000},
                 "cut_db": {"type": "number", "minimum": 1, "maximum": 12, "description": "깎는 양(dB), 기본 6"},
+                "q": {"type": "number", "minimum": 1, "maximum": 10, "description": "폭(Q) — 클수록 좁게 깎음, 기본 8"},
                 "confirmed": {"type": "boolean"},
             },
             "required": ["freq_hz"],
@@ -643,12 +644,17 @@ class WingTools:
         result = {"채널": channel, "채널이름": self._name("ch", channel),
                   "버스": bus, "버스이름": self._name("bus", bus)}
         gate = self._gate()
-        if level_db is not None:
+        closed_first = False
+        if level_db is None:
+            closed_first = self._close_first(gate, f"{base}/on", on, result, "센드")      # 레벨이 없으면 끄기만 — 바로 끄고 확인
+        else:
             cur = self._num(f"{base}/lvl")
             target = self._clamp(level_db)
             if safety.raise_needs_confirm(cur, target) and not confirmed:
                 raise ToolError(f"센드를 한 번에 {MAX_RAISE_DB:.0f} dB 넘게 올리는 변경입니다 "
                                 f"(현재 {self._db(cur)} → {target} dB). 하울링 위험이 있으니 사용자에게 확인받은 뒤 confirmed=true 로 다시 호출하세요.")
+            # 검증·승인이 다 끝난 뒤에만, 실제로 올리기 직전에 끄고 확인한다(round-10: 거부된 요청이 센드를 미리 끄지 않게. 끄기→확인→올리기 순서는 그대로)
+            closed_first = self._close_first(gate, f"{base}/on", on, result, "센드")
             result["이전_레벨_dB"] = self._db(cur)
             ok, got = gate.lower(f"{base}/lvl", target, exact=True)      # 쓰고 읽어 확인(시간 초과도 미확인 → 재확인). 확인된(마지막) 값을 현재 레벨로 돌려준다
             result["현재_레벨_dB"] = self._db(got)
@@ -656,9 +662,19 @@ class WingTools:
                 # 쓴 값이 확인되지 않았다: 켜기와 함께면 켜지 않고, 레벨만이어도 오류로 알리고 공유 실패로 기억한다(뒤따르는 켜기 요청이 막힘)
                 raise ToolError(f"센드 레벨을 {target} dB 로 바꿨는데 콘솔이 {self._db(got)} 라고 답해 " + ("센드를 켜지 않았습니다" if on else "바뀌지 않았습니다")
                                 + ". 콘솔 연결을 확인하고 다시 시도하세요.")
-        if on is not None:
+        if on is not None and not closed_first:
             result["켜짐"] = bool(number_of(gate.set(f"{base}/on", 1 if on else 0)))
         return result
+
+    def _close_first(self, gate, addr, on, result, what, closed_value=0, key="켜짐"):
+        """끄는 요청(on 이 거짓)이면 닫는 쓰기를 먼저 하고 읽어 확인한다. 확인되지 않으면 아무 레벨도 쓰지 않고 오류(그 자리는 공유 실패로 기억).
+        돌려주는 값: 이미 닫았으면 True(뒤에서 다시 쓰지 않는다)."""
+        if on is None or on:
+            return False
+        if not gate.close(addr, closed_value):
+            raise ToolError(f"{what}을(를) 끄는 쓰기를 했는데 콘솔이 꺼졌다고 답하지 않아 레벨을 바꾸지 않았습니다 — 이 자리를 켜거나 올리지 않습니다. 콘솔 연결을 확인하고 다시 시도하세요.")
+        result[key] = False if key == "켜짐" else True
+        return True
 
     def set_fader(self, kind, index, db, confirmed=False):
         base = self._check(kind, index)
@@ -776,14 +792,16 @@ class WingTools:
                 "outputs": routing["by_source"], "outputNodes": routing.get("nodes", {}), "outputRaw": routing.get("raw", {}),
                 "outGroupLabels": {g: l for g, _, l in self.OUT_GROUPS}, "otherOutputs": routing["other"]}
 
-    def _guarded_set(self, address, target, confirmed, what, gate=None, verify_open=False):
-        """레벨 쓰기. verify_open=True 는 '이 쓰기 뒤에 같은 요청이 켜기·뮤트 풀기를 한다'는 뜻 — 쓴 값이 확인되지 않으면 오류(열지 않음)."""
+    def _guarded_set(self, address, target, confirmed, what, gate=None, verify_open=False, before=None):
+        """레벨 쓰기. before: 검증·승인 뒤 쓰기 직전에 부를 함수. verify_open=True 는 '이 쓰기 뒤에 같은 요청이 켜기·뮤트 풀기를 한다'는 뜻 — 쓴 값이 확인되지 않으면 오류(열지 않음)."""
         gate = gate or self._gate()
         cur = self._num(address)
         target = self._clamp(target)
         if safety.raise_needs_confirm(cur, target) and not confirmed:
             raise NeedConfirm(f"{what}을(를) 한 번에 {MAX_RAISE_DB:.0f} dB 넘게 올립니다 "
                               f"({self._db(cur)} → {round(target, 1)} dB). 하울링 위험이 있습니다.")
+        if before is not None:
+            before()          # 검증·승인이 끝난 뒤, 실제 쓰기 직전에 할 일(끄는 요청의 닫기 확인) — 거부된 요청은 여기까지 오지 않는다(round-10)
         # 레벨 쓰기는 항상 읽어서 확인한다(켜기와 함께든 슬라이더만이든): 안 먹었으면 오류로 알리고, 그 자리를 공유 실패 기억에 적어
         # 뒤따르는 '켜기'·뮤트 풀기 요청이 옛 레벨로 열지 못하게 한다. 올리기·사용자가 정한 값이라 목표와 양쪽으로 맞아야 통과.
         ok, got = gate.lower(address, target, exact=True)
@@ -820,12 +838,17 @@ class WingTools:
         base = f"/ch/{channel}/main/{main}"
         result = {"채널": channel, "채널이름": self._name("ch", channel), "메인": main, "메인이름": self._name("main", main)}
         gate = self._gate()
+        cf = []
+        close = lambda: cf.append(self._close_first(gate, f"{base}/on", on, result, "메인 센드"))      # 올리기 직전에 끄고 확인(round-10)
         if level_db is not None:
             try:
-                result["이전_레벨_dB"], result["현재_레벨_dB"] = self._guarded_set(f"{base}/lvl", level_db, confirmed, "메인 센드", gate=gate, verify_open=bool(on))
+                result["이전_레벨_dB"], result["현재_레벨_dB"] = self._guarded_set(f"{base}/lvl", level_db, confirmed, "메인 센드", gate=gate, verify_open=bool(on), before=close)
             except NeedConfirm as e:
                 raise ToolError(f"{e} 사용자에게 확인받은 뒤 confirmed=true 로 다시 호출하세요.")
-        if on is not None:
+        if not cf:
+            close()
+        closed_first = cf[0]
+        if on is not None and not closed_first:
             result["켜짐"] = bool(number_of(gate.set(f"{base}/on", 1 if on else 0)))
         return result
 
@@ -833,6 +856,7 @@ class WingTools:
         """화면 슬라이더/버튼에서 오는 직접 조절.
 
         target: {"type":"bus","ch":N,"bus":B} | {"type":"main","ch":N,"main":M} | {"type":"mtx","src":"m1|b8","mtx":X}
+                | {"type":"master","kind":"bus|main|mtx","index":N}   (버스·메인·매트릭스 자체의 페이더·뮤트)
         level: 화면에 보이는 값(dB). main 은 '실제로 들리는 크기'(채널 페이더+센드)로 받아 변환합니다.
         """
         t = target.get("type")
@@ -841,25 +865,35 @@ class WingTools:
             ch, b = int(target["ch"]), int(target["bus"])
             self._check("ch", ch); self._check("bus", b)
             base = f"/ch/{ch}/send/{b}"
+            cf = []
+            close = lambda: cf.append(self._close_first(gate, f"{base}/on", on, {}, "모니터 센드"))      # 끄는 요청은 레벨보다 먼저 끄고 확인(round-9 C1), 검증·승인 뒤 올리기 직전에(round-10)
             if level is not None:
-                self._guarded_set(f"{base}/lvl", level, confirmed, "모니터 센드", gate=gate, verify_open=bool(on))
-            if on is not None:
+                self._guarded_set(f"{base}/lvl", level, confirmed, "모니터 센드", gate=gate, verify_open=bool(on), before=close)
+            if not cf:
+                close()
+            closed = cf[0]
+            if on is not None and not closed:
                 gate.set(f"{base}/on", 1 if on else 0)
         elif t == "main":
             ch, m = int(target["ch"]), int(target["main"])
             self._check("ch", ch); self._check("main", m)
             base = f"/ch/{ch}/main/{m}"
+            cf = []
+            close = lambda: cf.append(self._close_first(gate, f"{base}/on", on, {}, "메인 센드"))
             if level is not None:
                 if m == 1:
                     # MAIN 은 채널 페이더 자체를 움직임 (메인 센드는 0 dB 기준)
                     lvl = self._num(f"{base}/lvl") or 0.0
-                    self._guarded_set(f"/ch/{ch}/fdr", float(level) - lvl, confirmed, "채널 페이더", gate=gate, verify_open=bool(on))
+                    self._guarded_set(f"/ch/{ch}/fdr", float(level) - lvl, confirmed, "채널 페이더", gate=gate, verify_open=bool(on), before=close)
                 else:
                     fdr = self._num(f"/ch/{ch}/fdr")
                     if fdr is None or fdr <= -143.9:
                         raise ToolError("채널 페이더가 내려가 있어(-∞) 이 출력으로 소리가 나가지 않습니다. 먼저 MAIN 에서 채널을 올려 주세요.")
-                    self._guarded_set(f"{base}/lvl", float(level) - fdr, confirmed, "메인 센드", gate=gate, verify_open=bool(on))
-            if on is not None:
+                    self._guarded_set(f"{base}/lvl", float(level) - fdr, confirmed, "메인 센드", gate=gate, verify_open=bool(on), before=close)
+            if not cf:
+                close()
+            closed = cf[0]
+            if on is not None and not closed:
                 gate.set(f"{base}/on", 1 if on else 0)
         elif t == "mtx":
             src, x = str(target["src"]), int(target["mtx"])
@@ -869,9 +903,14 @@ class WingTools:
             idx = int(src[1:])
             self._check(kind, idx); self._check("mtx", x)
             base = f"/{kind}/{idx}/send/MX{x}"
+            cf = []
+            close = lambda: cf.append(self._close_first(gate, f"{base}/on", on, {}, "매트릭스 센드"))
             if level is not None:
-                self._guarded_set(f"{base}/lvl", level, confirmed, "매트릭스 센드", gate=gate, verify_open=bool(on))
-            if on is not None:
+                self._guarded_set(f"{base}/lvl", level, confirmed, "매트릭스 센드", gate=gate, verify_open=bool(on), before=close)
+            if not cf:
+                close()
+            closed = cf[0]
+            if on is not None and not closed:
                 gate.set(f"{base}/on", 1 if on else 0)
         elif t == "master":
             # 버스·메인·매트릭스 자체의 전체 볼륨(페이더)과 뮤트
@@ -879,11 +918,16 @@ class WingTools:
             if kind not in ("bus", "main", "mtx"):
                 raise ToolError("잘못된 대상")
             base = self._check(kind, idx)
+            if on is not None and not on and kind == "main" and not confirmed:
+                raise NeedConfirm(f"{self._name(kind, idx) or '메인'}을(를) 뮤트하면 그 출력의 소리가 전부 꺼집니다.")      # 쓰기 전에 확인부터
+            cf = []
+            close = lambda: cf.append(self._close_first(gate, f"{base}/mute", on, {}, f"{KIND_KO[kind]} 뮤트", closed_value=1))      # 뮤트하는 요청은 레벨보다 먼저 뮤트하고 확인(검증·승인 뒤)
             if level is not None:
-                self._guarded_set(f"{base}/fdr", level, confirmed, f"{KIND_KO[kind]} 전체 볼륨", gate=gate, verify_open=bool(on))     # 뮤트를 풀기 전에 내린 값 확인
-            if on is not None:
-                if kind == "main" and not on and not confirmed:
-                    raise NeedConfirm(f"{self._name(kind, idx) or '메인'}을(를) 뮤트하면 그 출력의 소리가 전부 꺼집니다.")
+                self._guarded_set(f"{base}/fdr", level, confirmed, f"{KIND_KO[kind]} 전체 볼륨", gate=gate, verify_open=bool(on), before=close)     # 뮤트를 풀기 전에 내린 값 확인
+            if not cf:
+                close()
+            closed = cf[0]
+            if on is not None and not closed:
                 gate.set(f"{base}/mute", 0 if on else 1)
         else:
             raise ToolError("알 수 없는 조절 대상")
@@ -1001,6 +1045,11 @@ class WingTools:
                 # 현재 상태를 읽지 못한 경우(cur is None)에도 확인을 요구한다 — 모르면 위험한 쪽으로 보고 막는다
                 raise NeedConfirm("+48V 팬텀 전원을 바꾸면 스피커에서 '펑' 소리가 날 수 있습니다. 먼저 이 채널을 뮤트하는 것이 안전합니다."
                                   + (" (지금 팬텀 상태를 읽지 못했습니다.)" if cur is None else ""))
+            if target == 0:
+                # 끄는 쓰기(DSP·로우컷·팬텀 끄기)는 읽어 확인한다 — 안 꺼진 채 뒤따르는 레벨 값 쓰기가 켜진 처리에 걸리지 않게(프리셋은 '끄기 → 값 → 켜기' 순서, round-9 C7)
+                if not self._gate().close(addr, 0):
+                    raise ToolError(f"{param} 을(를) 끄는 쓰기를 했는데 콘솔이 꺼졌다고 답하지 않았습니다. 콘솔 연결을 확인하세요.")
+                return {"설정": param, "주소": addr, "이전": cur, "현재": 0}
             new = number_of(self._gate().set(addr, target))      # 켜기(DSP·로우컷·팬텀)는 관문을 지난다
             return {"설정": param, "주소": addr, "이전": cur, "현재": new}
         target = safety.clamp(self._fin(value, param), lo, hi)
@@ -1579,8 +1628,11 @@ class WingTools:
                     ok, _g = gate.lower(c["addr"], c["to"], exact=not lowering, opening=not lowering, raise_timeout=not lowering)
                     if not ok and not lowering:
                         not_taken.append(c["addr"])
-            for c in offs:
-                gate.set(c["addr"], int(c["to"]))
+            not_closed = [c["addr"] for c in offs if not gate.close(c["addr"], int(c["to"]))]      # 닫는 쓰기(뮤트 켜기·센드 끄기)도 읽어 확인(round-9 C1)
+            if not_closed:
+                # 닫힘이 확인되지 않았다 — 그 길로 이어진 어떤 레벨도 올리거나 페이드하지 않는다(올리기 0건)
+                raise ToolError("뮤트를 켜거나 센드를 끄는 쓰기를 했는데 콘솔이 그대로라고 답한 곳이 있어 레벨을 올리거나 켜지 않았습니다(올리기 쓰기는 하나도 하지 않음): "
+                                + ", ".join(sorted(not_closed)) + ". 콘솔 연결을 확인하고 되돌리기를 쓰거나 다시 시도하세요.")
             fade(down, lowering=True)
             if gate.failed:
                 # 열거나 올리는 쓰기를 '하기 전에' 멈춘다 — 내리기가 확인되지 않은 곳이 하나라도 있으면 어떤 열기도 쓰지 않는다(이미 켜져 있는 길을 통해 들리는 경우 포함)
@@ -1919,6 +1971,8 @@ class WingTools:
                   "mix": "섞는 양 %", "thr": "문턱", "knee": "니", "peak": "피크 리덕션", "comp": "컴프 양", "drive": "드라이브",
                   "hpf": "사이드체인 로우컷", "lim": "리미트"}
 
+    DYN_LEVEL_PARAMS = frozenset({"gain", "out", "in", "thr", "drive", "mix"})      # 소리 크기·누르는 양에 영향을 주는 컴프 값(dB·% 형). 어택·릴리즈·비율 같은 시간·비율 값은 읽어 확인하지 않는다
+
     def dyn_raw_params(self, ch):
         """빈티지 컴프(76LA 등)의 세부값 — 콘솔에 있는 그대로 [이름, 값, 표시]"""
         try:
@@ -1945,7 +1999,17 @@ class WingTools:
         if param not in names:
             raise ToolError(f"이 컴프에는 '{param}' 값이 없습니다. 고를 수 있는 것: {', '.join(sorted(names))}")
         cur = self._num_opt(f"/ch/{ch}/dyn/{param}")
-        new = number_of(self._gate().set(f"/ch/{ch}/dyn/{param}", self._raw(value, param)))      # 'on' 같은 켜기 값이면 관문이 막는다
+        addr = f"/ch/{ch}/dyn/{param}"
+        raw = self._raw(value, param)
+        if param in self.DYN_LEVEL_PARAMS:
+            # 소리 크기에 영향을 주는 값(게인·출력·입력·문턱·드라이브·섞는 양)은 쓰고 읽어 확인한다(round-8 T2).
+            # 안 먹으면 오류로 알리고 공유 실패로 기억해, 뒤따르는 컴프 켜기가 이전 보정 값으로 켜지지 않게 한다.
+            ok, got = self._gate().lower(addr, raw, exact=True, raise_timeout=True)
+            if not ok:
+                raise ToolError(f"컴프 '{param}' 을(를) {raw:g} 로 썼는데 콘솔이 {None if got is None else round(got, 2)} 라고 답해(확인되지 않음) "
+                                "바뀌지 않았습니다 — 이 채널의 컴프를 켜지 않습니다. 콘솔 연결을 확인하고 다시 시도하세요.")
+            return {"채널": ch, "설정": param, "이전": cur, "현재": got}
+        new = number_of(self._gate().set(addr, raw))      # 'on' 같은 켜기 값이면 관문이 막는다
         return {"채널": ch, "설정": param, "이전": cur, "현재": new}
 
     def comp_preset(self, channel, preset, preview_only=False):
@@ -2089,9 +2153,10 @@ class WingTools:
         return {"g": number_of(self.w.get(f"/main/1/eq/{b}g")), "f": number_of(self.w.get(f"/main/1/eq/{b}f")),
                 "q": number_of(self.w.get(f"/main/1/eq/{b}q")), "type": self._get_band_type(b)}
 
-    def apply_feedback_notch(self, freq_hz, cut_db=6, confirmed=False):
+    def apply_feedback_notch(self, freq_hz, cut_db=6, confirmed=False, q=8.0):
         f = safety.clamp(self._fin(freq_hz, "주파수"), 20.0, 20000.0)
         cut = safety.clamp(abs(self._fin(cut_db, "깎는 양")), 1.0, 12.0)
+        q = safety.clamp(self._fin(8.0 if q is None else q, "폭(Q)"), 1.0, 10.0)      # 화면의 '폭' 슬라이더(1=넓게 … 10=좁게). 기본 8 은 예전 고정값. NaN·무한대는 _fin 이 거부, 범위 밖은 1~10 으로 자른다
         if not confirmed:
             raise ToolError(f"메인 EQ 의 빈 밴드에 {f:.0f} Hz 를 {cut:.0f} dB 깎는 좁은 노치를 겁니다. 메인 소리가 바뀌니 "
                             "사용자에게 확인받은 뒤 confirmed=true 로 다시 호출하세요.")
@@ -2109,16 +2174,40 @@ class WingTools:
         self._fb_undo = {"band": band, "prev": prev, "eq_was_on": eq_was_on, "hz": f}      # 쓰기 전에 되돌리기 정보부터(도중에 멈춰도 되돌릴 수 있게)
         gate = self._gate()
         self._set_band_type(band, None)
-        gate.set(f"/main/1/eq/{band}f", f, opening=False)
-        gate.set(f"/main/1/eq/{band}q", 8.0, opening=False)
+        # 주파수·폭을 먼저 쓰고 '실제로 걸린 값'을 읽어 확인한 뒤에야 깎는다(round-9 C4). 콘솔은 값을 가까운 눈금으로 맞추므로(실물: 1000→1002.4 Hz, Q 8→7.98)
+        # 주파수는 상대 3 %·폭은 0.1(또는 3 %)까지 같은 값으로 본다. 안 걸렸으면 깎지도, EQ 를 켜지도 않는다(되돌리기 정보는 남김).
+        got_f = self._read_near(gate, f"/main/1/eq/{band}f", f, f * 0.03)
+        got_q = self._read_near(gate, f"/main/1/eq/{band}q", q, max(0.1, q * 0.03))
+        if got_f is None or got_q is None:
+            raise ToolError(f"노치의 주파수 {f:.0f} Hz·폭 {q:g} 을(를) 썼는데 콘솔이 주파수 {None if got_f is None else round(got_f, 1)}·폭 {None if got_q is None else round(got_q, 2)} 라고 답해 "
+                            "(확인되지 않음) 깎지도 EQ 를 켜지도 않았습니다. 콘솔 연결을 확인하고 다시 시도하세요. 밴드는 원래 값으로 되돌릴 수 있습니다(undo_feedback_notch).")
+        self._fb_undo["hz"] = round(got_f)
         ok, got = gate.lower(f"/main/1/eq/{band}g", -cut)          # 깎는 값을 쓰고 읽어 확인
         if not ok:
             raise ToolError(f"노치 게인을 {-cut:g} dB 로 썼는데 콘솔이 {None if got is None else round(got, 1)} dB 라고 답해(확인되지 않음) 메인 EQ 를 켜지 않았습니다. "
                             "콘솔 연결을 확인하고 필요하면 undo_feedback_notch 로 되돌리세요.")
         if not eq_was_on:
             gate.set("/main/1/eq/on", 1)          # 켜기는 마지막(깎는 값이 확인된 뒤)
-        return {"걸었음": {"밴드": band, "Hz": round(number_of(self.w.get(f"/main/1/eq/{band}f"))), "깎음_dB": round(got, 1)},
+        return {"걸었음": {"밴드": band, "Hz": round(got_f), "폭": round(got_q, 2), "깎음_dB": round(got, 1)},
                 "메인EQ": "켜짐", "안내": "계속 나면 같은 주파수를 한 번 더 깎거나 마이크 위치·볼륨을 줄이세요. 되돌리려면 undo_feedback_notch."}
+
+    def _read_near(self, gate, addr, target, tol):
+        """target 을 쓰고(관문을 지나) 콘솔이 돌려준 값, 아니면 읽은 값이 tol 안인지 최대 3회 확인. 맞으면 읽은 값, 아니면 None."""
+        got = None
+        try:
+            got = self._reply_num(gate.set(addr, target, opening=False))
+        except TimeoutError:
+            got = None
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.05)
+                try:
+                    got = self._num(addr)
+                except TimeoutError:
+                    got = None
+            if got is not None and math.isfinite(got) and abs(got - target) <= tol:
+                return float(got)
+        return None
 
     def undo_feedback_notch(self):
         u = getattr(self, "_fb_undo", None)
@@ -2127,7 +2216,8 @@ class WingTools:
         b, p = u["band"], u["prev"]
         gate = self._gate()
         if not u["eq_was_on"]:
-            gate.set("/main/1/eq/on", 0)      # 원래 바이패스였으면 EQ 부터 끈다 — 깎은 값을 먼저 풀면 켜진 EQ 에 중간 모양이 걸린다
+            if not gate.close("/main/1/eq/on", 0):      # 원래 바이패스였으면 EQ 부터 끄고 꺼졌는지 읽어 확인 — 깎은 값을 먼저 풀면 켜진 EQ 에 중간 모양이 걸린다(round-9 C4)
+                raise ToolError("메인 EQ 를 끄는 쓰기를 했는데 콘솔이 꺼졌다고 답하지 않아 노치를 풀지 않았습니다(깎은 채로 둠). 되돌리기 정보는 남겨 둡니다 — 콘솔 연결을 확인하고 다시 시도하세요.")
         ok, got = gate.lower(f"/main/1/eq/{b}g", p["g"], exact=True)      # 복원은 양쪽으로 확인(깎은 채 남았는데 성공으로 보고하지 않음)
         gate.set(f"/main/1/eq/{b}f", p["f"], opening=False)
         gate.set(f"/main/1/eq/{b}q", p["q"], opening=False)

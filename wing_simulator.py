@@ -267,6 +267,9 @@ def native_client(conn, ip):
                         ents = buf[i + 8:j]
                         kind = ents[0]
                         count = len(ents) - 1
+                        for old_key in mine:                               # 실제 WING 처럼 한 연결에는 미터 요청을 하나만 유지 — 새 요청이 앞선 것을 대체한다
+                            meter_subs.pop(old_key, None)
+                        mine.clear()
                         meter_subs[(ip, port, rid)] = [kind, count, time.time() + 5]
                         mine.add((ip, port, rid))
                         buf = buf[j + 1:]

@@ -127,6 +127,14 @@
   .fbbox { margin-top:14px; padding:12px 14px; border:1px solid var(--line); border-radius:12px; background: var(--raise); font-size:13px; }
   .fbrow { display:flex; align-items:center; gap:10px; justify-content:space-between; padding:6px 0; border-top:1px solid var(--line); }
   .rtachart { width:100%; height:auto; background: var(--raise); border:1px solid var(--line); border-radius:12px; }
+  .rtachart { cursor: crosshair; }
+  .rtachart .fbline { stroke:#f59e0b; stroke-width:1.5; stroke-dasharray:4 3; }
+  .rtachart .fbprev { fill:none; stroke:#22c55e; stroke-width:2; }
+  .rtachart .fblab { fill:#f59e0b; }
+  .fbmanual { margin-top:12px; padding-top:10px; border-top:1px solid var(--line); display:grid; gap:8px; }
+  .fbmanual label { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .fbmanual input[type=range] { flex:1 1 220px; max-width:420px; }
+  .fbmanual output { min-width:64px; font-weight:600; }
   .rtachart rect { fill:#8b6cff; opacity:.85; }
   .rtachart .g { stroke: var(--line); stroke-width:1; }
   .rtachart text { fill: var(--muted); font-size:10px; }
@@ -588,6 +596,14 @@
           <span class="muted">콘솔 RTA 입력을 메인 출력으로 두고, 삐– 소리가 날 때 눌러 보세요. 찾기만 하고 아무것도 바꾸지 않아요.</span>
           <div style="margin:8px 0"><button id="fbDetect">하울링 찾기</button> <button id="fbUndo" hidden>↶ 노치 되돌리기</button></div>
           <div id="fbOut"></div>
+          <div class="fbmanual">
+            <b>직접 정하기</b>
+            <span class="muted">위 그래프를 눌러 주파수를 고르거나 아래에서 조절하세요. 초록 선은 깎았을 때 예상 모양이에요(대략). 콘솔에는 아래 버튼을 누르기 전까지 아무것도 쓰지 않아요.</span>
+            <label>주파수 <input id="fbHz" type="range" min="0" max="1000" value="500"> <output id="fbHzV">—</output></label>
+            <label>깎는 양 <input id="fbCut" type="range" min="1" max="12" step="1" value="6"> <output id="fbCutV">6 dB</output></label>
+            <label>폭 <span class="muted">넓게</span> <input id="fbQ" type="range" min="1" max="10" step="0.5" value="8"> <span class="muted">좁게</span> <output id="fbQV">8</output></label>
+            <div style="margin-top:8px"><button id="fbApplyBtn" disabled>메인에서 깎기</button></div>
+          </div>
         </div>
       </div>
       <div id="viewFx" hidden>
@@ -1024,7 +1040,11 @@ function meterRow(label, db) {
   const hot = db > -3, w = (mdb(db) * 100).toFixed(1);
   return `<div class="mrow"><span class="mlab">${esc(label)}</span><span class="mbar"><i class="${hot ? 'hot' : ''}" style="width:${w}%"></i></span><span class="mval">${db <= -90 ? '−∞' : db.toFixed(0)}</span></div>`;
 }
+var rtaLast = null, fbSel = { hz: null, cut: 6, q: 8 };
+// 하울링 도우미: 노치(좁게 깎기) 예상 모양 — 피킹 필터의 대략적인 곡선(미리 보기용, 실제 콘솔 값과 조금 다를 수 있음)
+const fbGain = (f, f0, cut, q) => -cut / (1 + Math.pow(q * (f / f0 - f0 / f), 2));
 function rtaDraw(d) {
+  rtaLast = d;
   const W = 760, H = 200, L = 34, B = 22, T = 8, n = d.db.length, bw = (W - L - 6) / n;
   const y = v => T + (1 - Math.max(0, Math.min(1, (v + 90) / 90))) * (H - T - B);
   let s = '';
@@ -1034,8 +1054,31 @@ function rtaDraw(d) {
     const i = d.hz.findIndex(h => h >= hz); if (i < 0) return;
     s += `<text x="${L + i * bw}" y="${H - 6}" text-anchor="middle">${hz >= 1000 ? hz / 1000 + 'k' : hz}</text>`;
   });
+  if (fbSel.hz) {
+    const f0 = fbSel.hz; let i0 = d.hz.findIndex(h => h >= f0); if (i0 < 0) i0 = n - 1;
+    const x0 = L + i0 * bw + bw / 2;
+    s += `<line x1="${x0}" x2="${x0}" y1="${T}" y2="${H - B}" class="fbline"/><text x="${Math.min(x0 + 4, W - 60)}" y="${T + 10}" class="fblab">${f0} Hz</text>`;
+    s += `<polyline class="fbprev" points="${d.db.map((v, i) => `${L + i * bw + bw / 2},${y(v + fbGain(d.hz[i], f0, fbSel.cut, fbSel.q))}`).join(' ')}"/>`;
+  }
   $('rtaSvg').innerHTML = s;
 }
+function fbSetHz(hz) {
+  hz = Math.max(20, Math.min(20000, Math.round(hz)));
+  fbSel.hz = hz;
+  $('fbHz').value = Math.round(1000 * Math.log10(hz / 20) / 3); $('fbHzV').textContent = hz + ' Hz';
+  $('fbApplyBtn').disabled = false;
+  if (rtaLast) rtaDraw(rtaLast);
+}
+$('fbHz').oninput = e => fbSetHz(20 * Math.pow(10, 3 * (+e.target.value) / 1000));
+$('fbCut').oninput = e => { fbSel.cut = +e.target.value; $('fbCutV').textContent = fbSel.cut + ' dB'; if (rtaLast) rtaDraw(rtaLast); };
+$('fbQ').oninput = e => { fbSel.q = +e.target.value; $('fbQV').textContent = fbSel.q; if (rtaLast) rtaDraw(rtaLast); };
+$('rtaSvg').onclick = e => {
+  if (!rtaLast) return;
+  const r = $('rtaSvg').getBoundingClientRect(), W = 760, L = 34, n = rtaLast.hz.length, bw = (W - L - 6) / n;
+  const x = (e.clientX - r.left) / r.width * W;
+  const i = Math.max(0, Math.min(n - 1, Math.floor((x - L) / bw)));
+  fbSetHz(rtaLast.hz[i]);
+};
 async function meterLoop() {
   while (meterOn) {
     try {
@@ -1060,15 +1103,19 @@ async function fbDetect() {
     const r = await fbPost('detect'); const c = r['하울링_의심'];
     if (!c.length) { out.innerHTML = `<div class="hintbox">${esc(r['판단'])}</div>`; return; }
     out.innerHTML = c.map(x => `<div class="fbrow"><span><b>${x.Hz} Hz</b> · 주변보다 ${x['솟은_정도_dB']} dB 높음${x['커지는_중'] ? ' · <b style="color:#ef4444">커지는 중</b>' : ''}</span>
-      <button data-hz="${x.Hz}">메인에서 6 dB 깎기</button></div>`).join('') + `<div class="muted">${esc(r['안내'])}</div>`;
-    out.querySelectorAll('button[data-hz]').forEach(b => b.onclick = () => fbApply(+b.dataset.hz));
+      <button data-hz="${x.Hz}">이 주파수 고르기</button></div>`).join('') + `<div class="muted">${esc(r['안내'])} 고른 뒤 아래 '직접 정하기'에서 깎는 양·폭을 조절하고 적용하세요.</div>`;
+    out.querySelectorAll('button[data-hz]').forEach(b => b.onclick = () => fbSetHz(+b.dataset.hz));
+    fbSetHz(+c[0].Hz);
   } catch (e) { out.innerHTML = `<div class="hintbox err">${esc(e.message)}</div>`; }
 }
-async function fbApply(hz) {
-  if (!confirm(`메인(예배당) 소리에서 ${hz} Hz 를 6 dB 좁게 깎을까요?\n콘솔 메인 LR EQ 의 빈 밴드를 쓰고, 언제든 되돌릴 수 있어요.`)) return;
-  try { const r = await fbPost('apply', { freq_hz: hz, cut_db: 6, confirmed: true }); toast(`${hz} Hz 를 깎았어요 (밴드 ${r['걸었음']['밴드']}).`); $('fbUndo').hidden = false; }
+async function fbApply() {
+  const hz = fbSel.hz, cut = fbSel.cut, q = fbSel.q;
+  if (!hz) return;
+  if (!confirm(`메인(예배당) 소리에서 ${hz} Hz 를 ${cut} dB 깎을까요? (폭 ${q}, 클수록 좁아요)\n콘솔 메인 LR EQ 의 빈 밴드를 쓰고, 언제든 되돌릴 수 있어요.`)) return;
+  try { const r = await fbPost('apply', { freq_hz: hz, cut_db: cut, q: q, confirmed: true }); toast(`${r['걸었음']['Hz']} Hz 를 ${-r['걸었음']['깎음_dB']} dB 깎았어요 (밴드 ${r['걸었음']['밴드']}, 폭 ${r['걸었음']['폭']}).`); $('fbUndo').hidden = false; }
   catch (e) { toast(e.message, true); }
 }
+$('fbApplyBtn').onclick = fbApply;
 async function fbUndo() {
   try { await fbPost('undo'); toast('노치를 되돌렸어요.'); $('fbUndo').hidden = true; } catch (e) { toast(e.message, true); }
 }
