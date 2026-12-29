@@ -2336,6 +2336,60 @@ function chatNeedsReload(hasKeyNow) {
   if (hadChat !== hasKeyNow) setTimeout(() => location.reload(), 1200);
 }
 
+// ---------- 고정 IP 도우미 (공유기 예약에 필요한 값·순서 안내, 결과 확인)
+async function openFixedIp() {
+  let x;
+  const load = async () => { const r = await (await fetch('/api/fixedip')).json(); if (r.error) throw new Error(r.error); return r; };
+  try { x = await load(); } catch (e) { return toast(e.message, true); }
+  const copyRow = (label, value) => `<tr><td>${label}</td><td><b style="user-select:all">${esc(value)}</b></td>
+    <td><button type="button" class="mini" data-copy="${esc(value)}" aria-label="${label} 복사">복사</button></td></tr>`;
+  const result = () => {
+    if (!x.reservedIp) return '';
+    if (x.reservedOk && x.consoleIp === x.reservedIp) return `<div class="hintbox ok">✅ <b>예약이 잘 됐어요.</b> 콘솔이 다시 연결된 뒤에도 ${esc(x.reservedIp)} 그대로예요. (${esc(x.reservedOk)} 확인)</div>`;
+    if (x.consoleIp && x.consoleIp !== x.reservedIp) return `<div class="hintbox err">예약한 주소는 ${esc(x.reservedIp)}인데 지금은 ${esc(x.consoleIp)}예요. 공유기에서 예약이 저장·적용됐는지 확인해 주세요. 지금 주소로 새로 예약해도 돼요.</div>`;
+    return `<div class="hintbox">⏳ <b>${esc(x.reservedIp)} 예약을 확인하는 중이에요.</b> 이 화면을 열어 둔 채로 콘솔을 정상적으로 껐다 켜 주세요. 같은 주소로 돌아오면 확인이 끝나요.</div>`;
+  };
+  const body = () => `${result()}
+    ${x.problem ? `<div class="hintbox err">${esc(x.problem)}</div>` : ''}
+    ${x.mac ? `<table class="vtable">
+      ${copyRow('콘솔 MAC 주소 (장비 고유 번호)', x.mac)}
+      ${copyRow('예약할 IP (지금 쓰는 주소)', x.consoleIp)}</table>
+    <ol class="steps">
+      <li>${x.router ? `<a href="http://${esc(x.router)}/" target="_blank" rel="noopener noreferrer">공유기 관리 화면 열기 (${esc(x.router)})</a>${x.vendor ? ` — ${esc(x.vendor)} 공유기예요.` : ''}` : '공유기 스티커에 적힌 관리 주소를 브라우저에서 여세요.'}</li>
+      <li>관리자로 <b>직접 로그인</b>하세요. 아이디·비밀번호는 보통 공유기 바닥이나 옆면 스티커에 있어요. 이 프로그램은 비밀번호를 묻거나 저장하지 않아요.</li>
+      <li>이 메뉴를 찾으세요: <b>${esc(x.menu)}</b>. 이름은 모델마다 조금씩 달라요.</li>
+      <li>위의 MAC 주소와 IP를 넣고 <b>추가 → 저장(적용)</b>을 누르세요. 공유기가 다시 시작되면서 인터넷이 1~2분 끊길 수 있어요.</li>
+      <li>아래 <b>예약했어요</b>를 누르고, 콘솔을 정상적으로 껐다 켜세요.</li>
+    </ol>
+    <div class="hintbox">⚠ <b>예배가 없는 시간</b>에 하세요. 이 프로그램이 공유기 설정을 직접 바꾸지는 않아요.</div>` : ''}
+    <details class="hintbox"><summary><b>공유기에 들어갈 수 없을 때</b></summary><ul>
+      <li>인터넷 회사 고객센터에 “장비 하나에 고정 IP를 할당하고 싶다”고 문의하고 위의 두 값을 알려 주세요.</li>
+      <li>콘솔의 SETUP → NETWORK에서 직접 고정할 수도 있지만, 공유기가 같은 주소를 다른 장비에 주면 충돌해서 끊길 수 있어요. 공유기 예약을 먼저 해 보세요.</li>
+      <li>고정하지 않아도 돼요. 주소가 바뀌면 이 프로그램이 새 주소를 다시 찾아요.</li></ul></details>`;
+  openDialog(`<header><h3>📌 고정 IP 도우미</h3><p>${x.name ? `‘${esc(x.name)}’ ` : ''}콘솔이 항상 같은 주소를 쓰도록 공유기에 예약해요.</p></header>
+    <div class="body" id="fxBody"></div>
+    <footer><button type="button" id="fxClear">예약 확인 그만하기</button><span class="grow-sp"></span><button type="button" id="fxCheck">다시 확인</button>
+      <button type="button" class="primary" id="fxDone">예약했어요</button><button value="cancel">닫기</button></footer>`, d => {
+    const draw = () => {
+      d.querySelector('#fxBody').innerHTML = body();
+      d.querySelector('#fxClear').hidden = !x.reservedIp;
+      d.querySelector('#fxDone').hidden = !x.mac || x.reservedIp === x.consoleIp;
+      d.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {
+        try { await navigator.clipboard.writeText(b.dataset.copy); toast('복사했어요: ' + b.dataset.copy); }
+        catch (e) { toast('복사하지 못했어요. 값을 눌러 직접 복사해 주세요.', true); }
+      });
+    };
+    const act = (sel, fn) => d.querySelector(sel).onclick = async ev => {
+      ev.target.disabled = true;
+      try { x = await fn(); draw(); } catch (e) { toast(e.message, true); }
+      ev.target.disabled = false;
+    };
+    act('#fxCheck', load);
+    act('#fxDone', () => post('/api/fixedip', { action: 'reserved', ip: x.consoleIp }));
+    act('#fxClear', () => post('/api/fixedip', { action: 'clear' }));
+    draw();
+  });
+}
 async function openSettings(tab = 'church') {
   let s;
   try { s = await getSetup(); } catch (e) { return toast('프로그램과 연결이 끊겼습니다.', true); }
@@ -2358,6 +2412,9 @@ async function openSettings(tab = 'church') {
         ${consolePicker(s.wingIp)}
         <p class="muted">IP를 비워 두면 켤 때마다 콘솔을 자동으로 찾아요. 공유기가 콘솔 IP를 자주 바꾸면 자동이 편해요.</p>
         <button class="primary" id="cpSave" type="button">이 콘솔로 연결</button> <span class="ctlmsg" id="cpMsg"></span>
+        <hr class="sep">
+        <p><b>📌 콘솔 주소 고정하기</b> — 공유기가 콘솔 IP를 자주 바꾸면, 항상 같은 주소를 주도록 공유기에 예약하세요.</p>
+        <button id="fxOpen" type="button">고정 IP 도우미 열기</button>
         <hr class="sep"><button id="rerunWizard" type="button">처음 설정 마법사 다시 하기</button>
       </section>
       <section data-sec="manual" ${tab === 'manual' ? '' : 'hidden'}><div id="mnBox" class="muted">불러오는 중…</div></section>
@@ -2419,6 +2476,7 @@ async function openSettings(tab = 'church') {
       try { const r = await saveConsole(d.querySelector('#cpIp').value.trim()); m.style.color = 'var(--ok)'; m.textContent = r.connectedIp ? `${r.connectedIp} 로 연결했어요.` : '콘솔을 찾지 못했어요. 켜지면 자동으로 연결돼요.'; }
       catch (e) { m.style.color = 'var(--err)'; m.textContent = e.message; }
     };
+    d.querySelector('#fxOpen').onclick = () => { closeDialog(); openFixedIp(); };
     d.querySelector('#rerunWizard').onclick = () => { closeDialog(); openWizard(); };
     bindKeySection(d, chatNeedsReload);
     manualSection(d.querySelector('#mnBox'));

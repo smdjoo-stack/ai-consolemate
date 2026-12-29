@@ -449,6 +449,16 @@ class Health:
         self.status["family"] = fam
         print(f"콘솔 다시 찾음: {ip}")
 
+    def _check_reserved(self, ip, came_back):
+        """고정 IP 예약 확인: 연결이 끊겼던(껐다 켠) 콘솔이 예약한 주소로 돌아왔으면 '확인됨'으로 적어 둠."""
+        state = getattr(self, "state", None)
+        cfg = (state or {}).get("cfg") or {}
+        if came_back and cfg.get("reserved_ip") == ip and not cfg.get("reserved_ok"):
+            try:
+                state["cfg"] = update_config(reserved_ok=time.strftime("%Y-%m-%d %H:%M"))
+            except (OSError, ValueError, TimeoutError):
+                pass            # 적어 두지 못해도 연결 점검은 계속
+
     def _internet(self):
         """Claude 서버에 닿는지 (30초마다, 연결만 시도하고 데이터는 보내지 않음)."""
         if time.time() - self.net_checked > 30:
@@ -483,6 +493,7 @@ class Health:
                     ronly = number_of(w.get("/$ctl/OSC/ronly"))
                     console["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
                     main_mute = number_of(w.get("/main/1/mute"))
+                    self._check_reserved(w.host, came_back=self.fails >= 2)
                     self.fails = 0
                     self.last_ok = time.time()
                     console["state"] = "slow" if console["latency_ms"] > 300 else "ok"
@@ -503,7 +514,11 @@ class Health:
             moved = getattr(self, "moved", None)
             if moved and time.time() - moved["at"] < 120 and console["state"] != "down":
                 warnings.append({"level": "good", "text": f"콘솔 IP가 바뀌어({moved['from']} → {moved['to']}) 자동으로 다시 연결했습니다.",
-                                 "hint": "공유기가 콘솔 주소를 바꾼 것이에요. 설정도 새 주소로 고쳐 두었어요."})
+                                 "hint": "공유기가 콘솔 주소를 바꾼 것이에요. 자주 바뀌면 ⚙ 설정 → 콘솔 연결 → 고정 IP 도우미를 써 보세요."})
+            reserved = ((getattr(self, "state", None) or {}).get("cfg") or {}).get("reserved_ip") or ""
+            if reserved and console["state"] != "down" and console["ip"] != reserved and not console["ip"].startswith("127."):
+                warnings.append({"level": "warn", "text": f"콘솔이 예약한 주소({reserved})가 아닌 {console['ip']}로 연결되었습니다.",
+                                 "hint": "공유기 예약이 저장되지 않았을 수 있어요. ⚙ 설정 → 콘솔 연결 → 고정 IP 도우미에서 확인하세요. 조작은 그대로 됩니다."})
             if console["state"] == "down":
                 warnings.insert(0, {"level": "err", "text": "콘솔과 통신이 끊겼습니다. 화면의 값이 실제와 다를 수 있습니다.",
                                     "hint": "확인 순서: ① 콘솔 전원 ② 콘솔 뒷면 랜선(공유기 연결) ③ 이 PC의 네트워크 ④ 콘솔 SETUP → REMOTE의 REMOTE LOCK. 다시 연결되면 자동으로 복구됩니다."})
@@ -552,6 +567,12 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
 
         def log_message(self, *a):
             pass
+
+        def _fixedip_info(self):
+            import fixedip
+            cfg = state["cfg"]
+            info = fixedip.lookup(assistant.tools.w.host if assistant.tools and status.get("connected") else "")
+            return dict(info, name=cfg.get("console_name", ""), reservedIp=cfg.get("reserved_ip", ""), reservedOk=cfg.get("reserved_ok", ""))
 
         def _is_local(self):
             return self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
@@ -783,6 +804,10 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                             "canEdit": self._is_local()})
             elif self.path == "/api/tablet":
                 self._json(self._tablet_info())
+            elif self.path == "/api/fixedip":
+                if not self._is_local():
+                    return self._json({"error": "고정 IP 도우미는 방송실 PC에서만 쓸 수 있습니다."}, 403)
+                self._json(self._fixedip_info())
             elif self.path == "/api/discover":
                 found = sorted(discover(timeout=1.5), key=lambda f: f["ip"].startswith("127."))
                 self._json({"consoles": [dict(f, practice=f["ip"].startswith("127.")) for f in found]})
@@ -1106,6 +1131,23 @@ def make_handler(assistant: Assistant, status: dict, health: "Health", state: di
                 status["provider"] = provider
                 self._json({"ok": True, "result": result, "message": msg, "keyHint": key_hint(active_key),
                             "provider": provider, "googleModel": state["cfg"].get("google_model", "")})
+            elif self.path == "/api/fixedip":
+                # 공유기에는 아무것도 보내지 않음 — '이 주소로 예약했다'를 이 PC 에 적어 두고 지켜보기만 함
+                if not self._is_local():
+                    return self._json({"error": "고정 IP 도우미는 방송실 PC에서만 쓸 수 있습니다."}, 403)
+                try:
+                    if data.get("action") == "clear":
+                        state["cfg"] = update_config(reserved_ip="", reserved_ok="")
+                    elif data.get("action") == "reserved":
+                        now = self._fixedip_info()
+                        if not now["mac"] or data.get("ip") != now["consoleIp"]:
+                            return self._json({"error": now["problem"] or "그사이 콘솔 주소가 바뀌었어요. 창을 다시 열어 새 값을 확인해 주세요."}, 409)
+                        state["cfg"] = update_config(reserved_ip=now["consoleIp"], reserved_ok="")
+                    else:
+                        return self._json({"error": "알 수 없는 요청"}, 400)
+                    self._json(self._fixedip_info())
+                except (OSError, ValueError, TimeoutError) as e:
+                    self._json({"error": f"저장하지 못했습니다: {e}"}, 500)
             elif self.path == "/api/sublogin":
                 if not self._is_local():
                     return self._json({"error": "이 프로그램이 켜진 컴퓨터에서만 할 수 있습니다."}, 403)

@@ -17,7 +17,7 @@ HERE = Path(__file__).parent
 FILES = [
     "app.py", "wing_osc.py", "wing_tools.py", "scenes.py", "speakers.py", "manuals.py", "consoles.py", "x32_osc.py", "gemini.py", "voice_eq.py", "tones.py", "claude_sub.py", "compressor.py", "refsong.py",
     "wing_simulator.py", "x32_simulator.py", "wing_mcp.py",
-    "x32_fx.py", "x32_fx_params.json", "qr.py", "church_setup.py", "safety.py",
+    "x32_fx.py", "x32_fx_params.json", "qr.py", "church_setup.py", "safety.py", "fixedip.py",
     "wing_knowledge.md", "x32_knowledge.md", "index.html", "requirements.txt", "start.bat", "install.bat", "실행.bat",
     "테스트(콘솔없이).bat", "README.md", "LICENSE",
 ]
@@ -44,8 +44,8 @@ def check_closure():
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 names = [node.value]      # 파일 이름 글자(예: "x32_fx_params.json")
             for n in names:
-                if len(n) > 80 or "/" in n or "\n" in n or n in have or n in NEVER or n == "make_dist.py":
-                    continue          # 긴 글·경로 글자는 파일 이름이 아님
+                if len(n) > 80 or "/" in n or "\n" in n or n in have or n in NEVER or n == "make_dist.py" or n.endswith(".lock"):
+                    continue          # 긴 글·경로 글자는 파일 이름이 아님, *.lock 은 실행 중 생기는 파일
                 if (HERE / n).is_file():
                     missing.add(n)
     if missing:
