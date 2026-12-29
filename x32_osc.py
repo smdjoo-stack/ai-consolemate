@@ -365,13 +365,20 @@ class X32Client:
         return self.get(address)
 
     # ---- 미터 · RTA
+    def _meter_stream(self):
+        """콘솔 IP가 바뀌면(self.host 갱신) 미터도 새 주소로 다시 엶 (옛 주소에 남던 문제 고침)."""
+        if self._meters.host != self.host:
+            self._meters.IDLE = 0
+            self._meters = MeterStream(self.host, self.port)
+        return self._meters
+
     def meters(self):
         """(시각, [dB...]) — /meters/1 묶음."""
-        return self._meters.read(METER_ALL)
+        return self._meter_stream().read(METER_ALL)
 
     def rta(self):
         """(시각, [dB...]) — RTA 막대들(왼쪽이 저음)."""
-        return self._meters.read(METER_RTA)
+        return self._meter_stream().read(METER_RTA)
 
     def close(self):
         self._meters.IDLE = 0

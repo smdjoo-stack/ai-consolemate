@@ -14,3 +14,8 @@ manuals/
 dist/
 __pycache__/
 *.pyc
+
+# 실행 중 생기는 잠금 파일 · 점검 기록 (교회 정보)
+*.lock
+점검기록/
+점검기록*.zip

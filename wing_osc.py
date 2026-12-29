@@ -365,12 +365,20 @@ class WingClient:
         self._lock = threading.Lock()
         self._meters = WingMeterStream(host)
 
+    def _meter_stream(self):
+        """콘솔 IP가 바뀌어(self.host 갱신) 연결을 옮겼으면 미터도 새 주소로 다시 엶.
+        (예전에는 처음 주소에 남아 '미터 연결 실패 (옛 IP)'가 났음 — 2026-12-19)"""
+        if self._meters.host != self.host:
+            self._meters.stop()
+            self._meters = WingMeterStream(self.host)
+        return self._meters
+
     def meters(self):
         """{'ch': (시각, [40개 dB]), 'bus': (...16), 'main': (...4)}"""
-        return self._meters.read(("ch", "bus", "main"))
+        return self._meter_stream().read(("ch", "bus", "main"))
 
     def rta(self):
-        return self._meters.read(("rta",))["rta"]
+        return self._meter_stream().read(("rta",))["rta"]
 
     def _drain(self):
         self._sock.setblocking(False)
