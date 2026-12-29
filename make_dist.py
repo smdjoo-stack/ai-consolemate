@@ -17,7 +17,7 @@ HERE = Path(__file__).parent
 FILES = [
     "app.py", "wing_osc.py", "wing_tools.py", "scenes.py", "speakers.py", "manuals.py", "consoles.py", "x32_osc.py", "gemini.py", "voice_eq.py", "tones.py", "claude_sub.py", "compressor.py", "refsong.py",
     "wing_simulator.py", "x32_simulator.py", "wing_mcp.py",
-    "x32_fx.py", "x32_fx_params.json", "qr.py", "church_setup.py", "safety.py", "fixedip.py",
+    "x32_fx.py", "x32_fx_params.json", "qr.py", "church_setup.py", "safety.py", "fixedip.py", "codex_sub.py",
     "wing_knowledge.md", "x32_knowledge.md", "index.html", "requirements.txt", "start.bat", "install.bat", "실행.bat",
     "테스트(콘솔없이).bat", "README.md", "LICENSE",
 ]
@@ -65,7 +65,7 @@ FIRST = """AI 콘솔메이트 설치 방법
    - Python이 없으면 자동으로 설치합니다(무료, 공식 배포판). 중간에 허락을 물으면 '예'.
    - 바탕화면에 'AI 콘솔메이트' 아이콘이 생깁니다.
 3. 브라우저가 열리면 '처음 설정' 안내를 따라 하세요:
-   콘솔 찾기 → 교회 이름·메모 → (선택) Claude API 키 → 완료
+   콘솔 찾기 → 교회 이름·메모 → (선택) AI 연결 → 완료
 4. 다음부터는 바탕화면 'AI 콘솔메이트' 아이콘만 누르면 됩니다.
 
 필요한 것
@@ -74,7 +74,8 @@ FIRST = """AI 콘솔메이트 설치 방법
   (X32·M32는 라우팅 바꾸기와 이펙트 조절이 아직 안 됩니다)
 - 콘솔과 이 PC가 같은 공유기(네트워크)에 연결
 - 콘솔 SETUP → REMOTE 에서 원격 잠금(REMOTE LOCK) 꺼짐
-- (AI 대화를 쓰려면) Claude API 키 — https://console.anthropic.com
+- (AI 대화를 쓰려면) 아래 중 하나 — 오른쪽 위 설정(톱니바퀴) → AI 연결
+  Claude 구독 / ChatGPT 구독 / Claude API 키 / Google AI Studio 키
 
 자세한 내용은 README.md 를 보세요.
 """
@@ -141,6 +142,7 @@ CHURCH_FIRST = """AI 콘솔메이트 — 우리 교회 설정 포함판 (다른 
 4. AI 대화 연결: 오른쪽 위 ⚙ 설정 → 🔑
    - Claude 구독: 'Claude 구독 (Pro/Max)' → 'Claude 계정으로 로그인' → '로그인 확인' → 'Claude 구독으로 고정'
      (새 PC에 Claude 데스크톱 앱이 설치되어 있어야 합니다)
+   - ChatGPT 구독: 'ChatGPT 구독 (Plus/Pro)' → (없으면 'Codex 설치') → 'ChatGPT 계정으로 로그인' → '로그인 확인' → 'ChatGPT 구독으로 고정'
    - 또는 Claude API 키 / Google AI Studio 키를 넣어도 됩니다.
 5. (선택) Claude 앱 채팅에서도 콘솔을 조작하려면 README.md 의 'Claude 구독으로 쓸 수 있나요?'를 보세요.
 

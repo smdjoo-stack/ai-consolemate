@@ -1444,8 +1444,8 @@ $('reset').addEventListener('click', async () => {
 
 const GUIDE = `<div class="head"><h2>대화 기능이 꺼져 있습니다</h2></div>
   <div class="guide">
-    <p>지금은 <b>보기 전용</b>입니다. 말로 요청하는 대화창을 쓰려면 AI API 키(Google AI Studio 또는 Claude)가 필요합니다.</p>
-    <p><button class="primary" id="guideKey" type="button">🔑 API 키 넣기</button></p>
+    <p>지금은 <b>보기 전용</b>입니다. 말로 요청하는 대화창을 쓰려면 AI를 연결해야 합니다 (Claude 구독 · ChatGPT 구독 · API 키).</p>
+    <p><button class="primary" id="guideKey" type="button">🔑 AI 연결하기</button></p>
     <p class="muted">흐름도, 직접 조절, 예배 순서 버튼은 키 없이도 쓸 수 있어요.</p>
     <p class="muted">💡 <b>Claude 구독(Pro/Max)</b>이 있으면 키 없이 <b>Claude 앱 채팅</b>에서 말로 조작할 수 있어요 ('AI 콘솔메이트' 도구 연결). 바뀐 내용은 이 화면에 그대로 보여요.</p>
   </div>`;
@@ -2240,7 +2240,8 @@ async function saveConsole(ipValue) {
 }
 
 const PROVIDERS = {
-  subscription: { label: 'Claude 구독 (Pro/Max)', sub: true },
+  subscription: { label: 'Claude 구독 (Pro/Max)', sub: true, who: 'Claude', plan: 'Pro/Max 구독', login: '/api/sublogin', missing: 'Claude 데스크톱 앱을 설치하고 다시 확인해 주세요.' },
+  gpt: { label: 'ChatGPT 구독 (Plus/Pro)', sub: true, who: 'ChatGPT', plan: 'Plus/Pro 구독', login: '/api/gptlogin', install: '/api/gptinstall', missing: 'OpenAI의 공식 프로그램 Codex(무료, 약 200 MB)가 필요해요.' },
   google: { label: 'Google AI Studio (Gemini)', prefix: 'AIza', ph: 'AIza...', url: 'https://aistudio.google.com/apikey', site: 'Google AI Studio의 API 키 페이지', make: '<b>API 키 만들기(Create API key)</b>' },
   anthropic: { label: 'Claude API (충전식)', prefix: 'sk-ant-', ph: 'sk-ant-...', url: 'https://console.anthropic.com/settings/keys', site: 'Claude Console의 API Keys 페이지', make: '<b>Create Key</b>' },
 };
@@ -2255,8 +2256,8 @@ async function bindKeySection(d, onSaved) {
   try { st = await (await fetch('/api/settings')).json(); } catch (e) { box.textContent = '불러오지 못했어요.'; return; }
   let sel = st.provider || 'anthropic';
   const render = () => {
-    const P = PROVIDERS[sel], hint = st.keys[sel], S = st.subscription || {};
-    const sub = k => k === 'subscription' ? (S.loggedIn ? '✓ ' + esc(S.message) : '키·충전 없이 Claude 계정 구독으로 · 로그인 필요')
+    const P = PROVIDERS[sel], hint = st.keys[sel], S = st[sel] || {};
+    const sub = k => PROVIDERS[k].sub ? ((st[k] || {}).loggedIn ? '✓ ' + esc(st[k].message) : `키·충전 없이 ${PROVIDERS[k].who} 계정 구독으로 · ${(st[k] || {}).cli ? '로그인 필요' : '설치 필요'}`)
       : (st.keys[k] ? '키 저장됨 · ' + esc(st.keys[k]) : '키 없음') + (k === 'google' && st.googleModel ? ' · 모델 ' + esc(st.googleModel) : '');
     const head = `
       <p><b>어느 AI를 쓸까요?</b> 고른 AI로 <b>고정</b>돼요. 다른 AI로 저절로 바뀌지 않아요.</p>
@@ -2266,25 +2267,29 @@ async function bindKeySection(d, onSaved) {
       <hr class="sep">`;
     if (P.sub) {
       box.innerHTML = head + `
-        <p>Claude <b>Pro/Max 구독</b>으로 이 화면의 대화창을 써요. API 키나 충전이 필요 없고, 구독 사용량 안에서 쓰여요.</p>
+        <p>${P.who} <b>${P.plan}</b>으로 이 화면의 대화창을 써요. API 키나 충전이 필요 없고, 구독 사용량 안에서 쓰여요.</p>
         <ol class="steps">
-          <li><b>Claude 계정으로 로그인</b>을 누르면 검은 창과 브라우저가 열려요. 구독 중인 Claude 계정으로 로그인하고 허용하세요. (처음 한 번만)</li>
-          <li><b>로그인 확인</b>으로 로그인됐는지 보고, <b>Claude 구독으로 고정</b>을 누르세요.</li>
+          ${S.cli ? '' : `<li>${P.missing}${P.install ? ' 아래 <b>설치</b>를 누르고, 설치 창이 닫히면 <b>로그인 확인</b>을 누르세요.' : ''}</li>`}
+          <li><b>${P.who} 계정으로 로그인</b>을 누르면 검은 창과 브라우저가 열려요. 구독 중인 ${P.who} 계정으로 로그인하고 허용하세요. (처음 한 번만)</li>
+          <li><b>로그인 확인</b>으로 로그인됐는지 보고, <b>${P.who} 구독으로 고정</b>을 누르세요.</li>
         </ol>
         <div class="keystate ${S.loggedIn ? 'ok' : ''}">${S.loggedIn ? '✓ ' + esc(S.message) : esc(S.message || '아직 로그인하지 않았어요')}</div>
-        <p><button type="button" id="subLogin" ${S.cli ? '' : 'disabled'}>🔐 Claude 계정으로 로그인</button>
+        <p>${!S.cli && P.install ? '<button type="button" id="subInstall">⬇ Codex 설치</button>' : ''}
+           <button type="button" id="subLogin" ${S.cli ? '' : 'disabled'}>🔐 ${P.who} 계정으로 로그인</button>
            <button type="button" id="subCheck">로그인 확인</button>
-           <button type="button" class="primary" id="subUse">Claude 구독으로 고정</button></p>
+           <button type="button" class="primary" id="subUse" ${S.cli ? '' : 'disabled'}>${P.who} 구독으로 고정</button></p>
         <div class="ctlmsg" id="keyMsg" style="margin-top:8px"></div>
         <div class="muted">구독 방식은 답이 조금 느릴 수 있어요(몇 초~수십 초). 설명서 찾기·요약 만들기는 Claude API(충전식)에서만 돼요.</div>`;
       const msg = box.querySelector('#keyMsg');
       box.querySelectorAll('input[name=prov]').forEach(r => r.onchange = () => { sel = r.value; render(); });
-      box.querySelector('#subLogin').onclick = async () => {
-        try { const r = await post('/api/sublogin', {}); msg.style.color = 'var(--ok)'; msg.textContent = r.message; } catch (e) { msg.style.color = 'var(--err)'; msg.textContent = e.message; }
+      const open = path => async () => {
+        try { const r = await post(path, {}); msg.style.color = 'var(--ok)'; msg.textContent = r.message; } catch (e) { msg.style.color = 'var(--err)'; msg.textContent = e.message; }
       };
+      box.querySelector('#subLogin').onclick = open(P.login);
+      if (box.querySelector('#subInstall')) box.querySelector('#subInstall').onclick = open(P.install);
       box.querySelector('#subCheck').onclick = async () => { msg.textContent = '확인하는 중…'; st = await (await fetch('/api/settings')).json(); render(); };
       box.querySelector('#subUse').onclick = async () => {
-        try { const r = await post('/api/settings', { provider: 'subscription' }); msg.style.color = r.result === 'ok' ? 'var(--ok)' : '#fbbf24'; msg.textContent = r.message;
+        try { const r = await post('/api/settings', { provider: sel }); msg.style.color = r.result === 'ok' ? 'var(--ok)' : '#fbbf24'; msg.textContent = r.message;
           st = await (await fetch('/api/settings')).json(); checkHealth(); onSaved && onSaved(true); setTimeout(render, 1500); }
         catch (e) { msg.style.color = 'var(--err)'; msg.textContent = e.message; }
       };
@@ -2397,7 +2402,7 @@ async function openSettings(tab = 'church') {
     return openDialog(`<header><h3>설정</h3></header><div class="body"><div class="hintbox">설정은 이 프로그램이 켜진 컴퓨터(방송실 PC)에서만 바꿀 수 있어요.</div></div>
       <footer><button value="cancel">닫기</button></footer>`);
   }
-  const tabs = [['church', '⛪ 교회 정보'], ['console', '🎚 콘솔 연결'], ['manual', '📖 설명서'], ['key', '🔑 API 키'], ['tablet', '📱 태블릿'], ['backup', '💾 백업·옮기기']];
+  const tabs = [['church', '⛪ 교회 정보'], ['console', '🎚 콘솔 연결'], ['manual', '📖 설명서'], ['key', '🔑 AI 연결'], ['tablet', '📱 태블릿'], ['backup', '💾 백업·옮기기']];
   openDialog(`
     <header><h3>설정</h3><div class="tabs stabs" style="margin-top:10px">${tabs.map(([k, l]) => `<button type="button" data-st="${k}" class="${k === tab ? 'sel' : ''}">${l}</button>`).join('')}</div></header>
     <div class="body">
